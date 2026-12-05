@@ -37,6 +37,18 @@ if (-not (Test-Path (Join-Path $Flow "build.bat"))) {
     Invoke-Checked { git -C $PhysX checkout $FlowRef } "git checkout"
 }
 
+# Newer MSVC (14.4x) emits C4756 "overflow in constant arithmetic" for Flow's
+# use of INFINITY, and Flow builds with warnings-as-errors. Silence just that
+# warning; the Flow source itself is not modified.
+$Premake = Join-Path $Flow "premake5.lua"
+$PremakeText = Get-Content -Raw $Premake
+if ($PremakeText -notmatch '"4756"') {
+    $Patched = $PremakeText.Replace('disablewarnings { "4550" }', 'disablewarnings { "4550", "4756" }')
+    if ($Patched -eq $PremakeText) { throw "premake5.lua layout changed, cannot add /wd4756" }
+    Set-Content -NoNewline -Path $Premake -Value $Patched
+    Write-Host "== Patched premake5.lua: disabled MSVC warning C4756"
+}
+
 # ----------------------------------------------------------------- Flow build
 $FlowBin = Join-Path $Flow "_build\windows-x86_64\release"
 if (-not $SkipFlowBuild -or -not (Test-Path (Join-Path $FlowBin "nvflowext.dll"))) {
