@@ -1,0 +1,401 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bake operators: run flowbake.exe in the background and convert its output
+to a VDB sequence while it runs."""
+
+import glob
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+
+import bpy
+
+from . import fbk, scene_export, volume
+
+ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
+EXE_NAME = "flowbake.exe" if sys.platform == "win32" else "flowbake"
+
+
+def prefs(context):
+    addon = context.preferences.addons.get(__package__)
+    return addon.preferences if addon else None
+
+
+def flowbake_path(context):
+    p = prefs(context)
+    if p and p.flowbake_path:
+        return bpy.path.abspath(p.flowbake_path)
+    return os.path.join(ADDON_DIR, "bin", EXE_NAME)
+
+
+def cache_dir(context):
+    path = bpy.path.abspath(context.scene.flow_smoke.cache_dir)
+    if path.startswith("//") or not os.path.isabs(path):
+        # unsaved .blend: fall back to the temp directory
+        path = os.path.join(bpy.app.tempdir or os.path.expanduser("~"), "flow_cache")
+    return os.path.normpath(path)
+
+
+def _popen_kwargs(exe):
+    kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+              cwd=os.path.dirname(exe), errors="replace")
+    if sys.platform == "win32":
+        kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return kw
+
+
+# ------------------------------------------------------------------ job ----
+
+class BakeJob:
+    def __init__(self, exe, scene_path, out_dir, start, end, keep_raw, density_scale):
+        self.messages = queue.Queue()
+        self.out_dir = out_dir
+        self.start = start
+        self.end = end
+        self.keep_raw = keep_raw
+        self.density_scale = density_scale
+        self.cancelled = False
+        self.done = False
+        self.vdb = fbk.import_openvdb()
+        self.gpu = ""
+        self.proc = subprocess.Popen([exe, scene_path], **_popen_kwargs(exe))
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc.poll() is None:
+            self.proc.terminate()
+
+    def _run(self):
+        errors = []
+        frames_done = 0
+        log_path = os.path.join(self.out_dir, "flowbake.log")
+        try:
+            with open(log_path, "w", encoding="utf-8") as log:
+                for line in self.proc.stdout:
+                    log.write(line)
+                    line = line.strip()
+                    if line.startswith("FRAME "):
+                        parts = line.split()
+                        frame, total = int(parts[1]), int(parts[2])
+                        src = os.path.join(self.out_dir, "flow_%06d.fbk" % frame)
+                        dst = os.path.join(self.out_dir, volume.vdb_name(frame))
+                        try:
+                            fbk.fbk_to_vdb(self.vdb, src, dst, density_scale=self.density_scale)
+                            if not self.keep_raw:
+                                os.remove(src)
+                        except Exception as ex:  # keep baking, report once
+                            errors.append("frame %d: %s" % (frame, ex))
+                        frames_done += 1
+                        info = " ".join(parts[3:])
+                        self.messages.put(("progress", frames_done / max(total, 1),
+                                           "Frame %d (%d/%d) %s" % (frame, frames_done, total, info)))
+                    elif line.startswith("ERROR") or line.startswith("FLOWERROR"):
+                        errors.append(line)
+                        self.messages.put(("error", line))
+                    elif line.startswith("GPU "):
+                        self.gpu = line[4:]
+                        self.messages.put(("progress", 0.0, "Using GPU " + self.gpu))
+                    elif line.startswith("START"):
+                        self.messages.put(("progress", 0.0, "GPU ready, simulating..."))
+        except Exception as ex:
+            errors.append(str(ex))
+        code = self.proc.wait()
+        self.messages.put(("finished", code, errors, frames_done))
+        self.done = True
+
+
+_job = None
+
+
+def is_running():
+    return _job is not None and not _job.done
+
+
+# ------------------------------------------------------------ operators ----
+
+def _redraw(context):
+    wm = context.window_manager
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type in {"VIEW_3D", "PROPERTIES"}:
+                area.tag_redraw()
+
+
+class FLOW_OT_bake(bpy.types.Operator):
+    bl_idname = "flow_smoke.bake"
+    bl_label = "Bake Flow Smoke"
+    bl_description = "Simulate all Flow emitters on the GPU and write a VDB sequence"
+
+    _timer = None
+
+    @classmethod
+    def poll(cls, context):
+        return not is_running()
+
+    def execute(self, context):
+        global _job
+        scene = context.scene
+        s = scene.flow_smoke
+
+        exe = flowbake_path(context)
+        if not os.path.isfile(exe):
+            self.report({"ERROR"}, "flowbake not found at %s. Install the Windows build of the add-on "
+                                   "or set the path in the add-on preferences" % exe)
+            return {"CANCELLED"}
+        if fbk.import_openvdb() is None:
+            self.report({"ERROR"}, "This Blender build has no OpenVDB Python module (openvdb/pyopenvdb)")
+            return {"CANCELLED"}
+        if not scene_export.emitter_objects(scene):
+            self.report({"ERROR"}, "No Flow emitters. Select an object and enable 'Flow Emitter'")
+            return {"CANCELLED"}
+
+        out_dir = cache_dir(context)
+        os.makedirs(out_dir, exist_ok=True)
+        for pattern in ("flow_*.vdb", "flow_*.fbk", "flow_*.tmp", "flow_*.tmp.vdb"):
+            for path in glob.glob(os.path.join(out_dir, pattern)):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+        scene_path = os.path.join(out_dir, "scene.txt")
+        p = prefs(context)
+        device = p.device_index if p else -1
+        start, end, count = scene_export.write_scene_file(scene_path, scene, out_dir, device)
+
+        try:
+            _job = BakeJob(exe, scene_path, out_dir, start, end, s.keep_raw, s.density_scale)
+        except OSError as ex:
+            self.report({"ERROR"}, "Could not start flowbake: %s" % ex)
+            return {"CANCELLED"}
+
+        s.is_baking = True
+        s.progress = 0.0
+        s.status = "Starting GPU solver..."
+        self._started = time.time()
+        self._loaded_preview = False
+        wm = context.window_manager
+        self._timer = wm.event_timer_add(0.25, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        global _job
+        s = context.scene.flow_smoke
+        if event.type == "ESC" and event.value == "PRESS":
+            _job.cancel()
+            s.status = "Cancelling..."
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        finished = None
+        while True:
+            try:
+                msg = _job.messages.get_nowait()
+            except queue.Empty:
+                break
+            if msg[0] == "progress":
+                s.progress, s.status = msg[1], msg[2]
+            elif msg[0] == "error":
+                self.report({"WARNING"}, msg[1])
+            elif msg[0] == "finished":
+                finished = msg
+
+        # show the volume as soon as the first frame exists
+        if not self._loaded_preview and s.progress > 0.0:
+            if volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end):
+                self._loaded_preview = True
+
+        _redraw(context)
+        if finished is None:
+            return {"PASS_THROUGH"}
+
+        _, code, errors, frames = finished
+        context.window_manager.event_timer_remove(self._timer)
+        s.is_baking = False
+        volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end)
+        elapsed = time.time() - self._started
+        if _job.cancelled:
+            s.status = "Cancelled after %d frames" % frames
+            self.report({"WARNING"}, s.status)
+        elif code != 0 or errors:
+            detail = errors[0] if errors else "exit code %d" % code
+            s.status = "Failed: %s (see flowbake.log in the cache folder)" % detail
+            self.report({"ERROR"}, s.status)
+        else:
+            s.progress = 1.0
+            s.status = "Baked %d frames in %.1fs" % (frames, elapsed)
+            self.report({"INFO"}, s.status)
+        _job = None
+        _redraw(context)
+        return {"FINISHED"}
+
+
+class FLOW_OT_cancel(bpy.types.Operator):
+    bl_idname = "flow_smoke.cancel"
+    bl_label = "Cancel Bake"
+
+    @classmethod
+    def poll(cls, context):
+        return is_running()
+
+    def execute(self, context):
+        _job.cancel()
+        context.scene.flow_smoke.status = "Cancelling..."
+        return {"FINISHED"}
+
+
+class FLOW_OT_free(bpy.types.Operator):
+    bl_idname = "flow_smoke.free"
+    bl_label = "Free Bake"
+    bl_description = "Delete the baked VDB files in the cache folder"
+
+    @classmethod
+    def poll(cls, context):
+        return not is_running()
+
+    def execute(self, context):
+        out_dir = cache_dir(context)
+        removed = 0
+        for pattern in ("flow_*.vdb", "flow_*.fbk"):
+            for path in glob.glob(os.path.join(out_dir, pattern)):
+                os.remove(path)
+                removed += 1
+        ob = bpy.data.objects.get(volume.VOLUME_NAME)
+        if ob is not None:
+            bpy.data.objects.remove(ob)
+        context.scene.flow_smoke.status = "Removed %d files" % removed
+        context.scene.flow_smoke.progress = 0.0
+        return {"FINISHED"}
+
+
+class FLOW_OT_load(bpy.types.Operator):
+    bl_idname = "flow_smoke.load"
+    bl_label = "Load Cache"
+    bl_description = "(Re)create the FlowSmoke volume object from the existing cache"
+
+    def execute(self, context):
+        out_dir = cache_dir(context)
+        files = sorted(glob.glob(os.path.join(out_dir, "flow_*.vdb")))
+        if not files:
+            self.report({"ERROR"}, "No VDB files in %s" % out_dir)
+            return {"CANCELLED"}
+        frames = [int(os.path.basename(f)[5:11]) for f in files]
+        volume.ensure_volume_object(context, out_dir, min(frames), max(frames))
+        return {"FINISHED"}
+
+
+class FLOW_OT_update_material(bpy.types.Operator):
+    bl_idname = "flow_smoke.update_material"
+    bl_label = "Rebuild Material"
+    bl_description = "Recreate the FlowSmoke material from the settings above"
+
+    def execute(self, context):
+        mat = volume.ensure_material(context.scene.flow_smoke)
+        ob = bpy.data.objects.get(volume.VOLUME_NAME)
+        if ob is not None and not ob.data.materials:
+            ob.data.materials.append(mat)
+        return {"FINISHED"}
+
+
+class FLOW_OT_add_emitter(bpy.types.Operator):
+    bl_idname = "flow_smoke.add_emitter"
+    bl_label = "Add Flow Emitter"
+    bl_description = "Add a sphere empty at the 3D cursor that emits fire"
+    bl_options = {"REGISTER", "UNDO"}
+
+    preset: bpy.props.EnumProperty(
+        name="Type",
+        items=[("FIRE", "Fire", ""), ("SMOKE", "Smoke", ""), ("FIRE_SMOKE", "Fire + Smoke", "")],
+        default="FIRE",
+    )
+
+    def execute(self, context):
+        ob = bpy.data.objects.new("FlowEmitter", None)
+        ob.empty_display_type = "SPHERE"
+        ob.empty_display_size = 0.25
+        ob.location = context.scene.cursor.location
+        context.collection.objects.link(ob)
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        ob.flow_emitter.enabled = True
+        ob.flow_emitter.preset = self.preset
+        return {"FINISHED"}
+
+
+class FLOW_OT_check_gpu(bpy.types.Operator):
+    bl_idname = "flow_smoke.check_gpu"
+    bl_label = "Check GPU"
+    bl_description = "Ask flowbake which Vulkan GPUs it can use"
+
+    def execute(self, context):
+        exe = flowbake_path(context)
+        if not os.path.isfile(exe):
+            self.report({"ERROR"}, "flowbake not found at %s" % exe)
+            return {"CANCELLED"}
+        kw = _popen_kwargs(exe)
+        kw.pop("bufsize")
+        try:
+            proc = subprocess.run([exe, "--devices"], timeout=60, **kw)
+        except Exception as ex:
+            self.report({"ERROR"}, str(ex))
+            return {"CANCELLED"}
+        devices = [l for l in proc.stdout.splitlines() if l.startswith("DEVICE")]
+        if proc.returncode != 0 or not devices:
+            self.report({"ERROR"}, "No usable GPU: " + proc.stdout.strip()[-300:])
+            return {"CANCELLED"}
+        names = [d.split(" ", 1)[1] for d in devices]
+        self.report({"INFO"}, "Flow GPUs: " + " ; ".join(names))
+        return {"FINISHED"}
+
+
+class FlowPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    flowbake_path: bpy.props.StringProperty(
+        name="flowbake executable", subtype="FILE_PATH", default="",
+        description="Leave empty to use the one bundled with the add-on",
+    )
+    device_index: bpy.props.IntProperty(
+        name="GPU Index", default=-1, min=-1,
+        description="-1 = Auto (picks the discrete NVIDIA GPU, not the laptop's integrated one). "
+                    "Use Check GPU to list devices",
+    )
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "flowbake_path")
+        row = col.row()
+        row.prop(self, "device_index")
+        row.operator(FLOW_OT_check_gpu.bl_idname)
+        col.label(text="Bundled solver: " + os.path.join(ADDON_DIR, "bin", EXE_NAME))
+
+
+classes = (
+    FLOW_OT_bake,
+    FLOW_OT_cancel,
+    FLOW_OT_free,
+    FLOW_OT_load,
+    FLOW_OT_update_material,
+    FLOW_OT_add_emitter,
+    FLOW_OT_check_gpu,
+    FlowPreferences,
+)
+
+
+def register():
+    for cls in classes:
+        bpy.utils.register_class(cls)
+
+
+def unregister():
+    if _job is not None:
+        _job.cancel()
+    for cls in reversed(classes):
+        bpy.utils.unregister_class(cls)

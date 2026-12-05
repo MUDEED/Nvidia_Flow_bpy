@@ -1,0 +1,32 @@
+schema_version = "1.0.0"
+
+id = "flow_smoke"
+version = "0.1.0"
+name = "Flow GPU Smoke"
+tagline = "Sparse GPU smoke and fire baking with the open-source NVIDIA Flow solver"
+maintainer = "MUDEED"
+type = "add-on"
+
+website = "https://github.com/MUDEED/Nvidia_Flow_bpy"
+
+tags = ["Physics", "Animation"]
+
+blender_version_min = "5.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = [
+  "2026 MUDEED",
+  "2014-2025 NVIDIA CORPORATION & AFFILIATES (NVIDIA Flow, BSD-3-Clause)",
+]
+
+platforms = ["windows-x64"]
+
+[permissions]
+files = "Writes simulation caches and runs the bundled flowbake.exe solver"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "*.zip",
+]

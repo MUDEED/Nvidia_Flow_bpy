@@ -1,0 +1,90 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # only used to attach the zip to a GitHub Release on v* tags
+
+env:
+  # NVIDIA-Omniverse/PhysX commit with Flow 2.2
+  FLOW_REF: f87feb8a733d81fe168e427656bdcc11be104187
+
+jobs:
+  test-linux:
+    # Compile checks + add-on tests that need no GPU
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Flow and NanoVDB headers
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/NVIDIA-Omniverse/PhysX.git _deps/physx
+          git -C _deps/physx sparse-checkout set flow/include flow/external/vulkan
+          git -C _deps/physx checkout "$FLOW_REF"
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/AcademySoftwareFoundation/openvdb.git _deps/openvdb
+          git -C _deps/openvdb sparse-checkout set nanovdb/nanovdb
+
+      - name: Build flowbake + writer test
+        run: |
+          cmake -S native -B _build -DCMAKE_BUILD_TYPE=Release \
+            -DFLOW_SDK_DIR=$PWD/_deps/physx/flow -DNANOVDB_INCLUDE_DIR=$PWD/_deps/openvdb/nanovdb
+          cmake --build _build -j4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Blender as a Python module
+        run: pip install bpy==5.0.1
+
+      - name: NanoVDB -> .fbk -> .vdb round trip
+        run: |
+          BPY_SITE=$(python -c "import os, importlib.util as u; print(os.path.join(os.path.dirname(u.find_spec('bpy').origin), '5.0/python/lib/python3.11/site-packages'))")
+          ./_build/test_fbk_writer _build/t.fbk
+          PYTHONPATH=$BPY_SITE python native/tests/test_fbk.py _build/t.fbk _build/t.vdb
+
+      - name: Add-on end-to-end test in Blender
+        run: |
+          BPY_SITE=$(python -c "import os, importlib.util as u; print(os.path.join(os.path.dirname(u.find_spec('bpy').origin), '5.0/python/lib/python3.11/site-packages'))")
+          PYTHONPATH=$BPY_SITE python tests/run_e2e.py _build/test_fbk_writer
+
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Flow build
+        uses: actions/cache@v4
+        with:
+          path: _deps/physx
+          key: flow-${{ env.FLOW_REF }}-v1
+
+      - name: Build Flow, flowbake and package
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -FlowRef $env:FLOW_REF -SkipFlowBuild
+
+      - name: Smoke test flowbake (no GPU on CI, must fail cleanly)
+        shell: pwsh
+        run: |
+          $exe = "_build/package/flow_smoke/bin/flowbake.exe"
+          & $exe
+          if ($LASTEXITCODE -ne 1) { throw "usage exit code should be 1, got $LASTEXITCODE" }
+          & $exe --devices
+          Write-Host "--devices exit code: $LASTEXITCODE (no GPU on CI is expected)"
+          exit 0
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flow_smoke-windows-x64
+          path: dist/*.zip
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
