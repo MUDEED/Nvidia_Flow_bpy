@@ -82,6 +82,30 @@ class FLOW_PT_emitter(FlowPanel, bpy.types.Panel):
         col.prop(em, "couple_burn")
 
 
+class FLOW_PT_obstacle(FlowPanel, bpy.types.Panel):
+    bl_label = "Obstacle"
+    bl_parent_id = "FLOW_PT_main"
+
+    def draw(self, context):
+        layout = self.layout
+        ob = context.object
+        layout.operator("flow_smoke.add_obstacle", icon="ADD")
+        if ob is None:
+            return
+        obs = ob.flow_obstacle
+        layout.prop(obs, "enabled", text="%s is a Flow Obstacle" % ob.name)
+        if not obs.enabled:
+            return
+        layout.use_property_split = True
+        layout.use_property_decorate = True
+        layout.prop(obs, "active")
+        layout.prop(obs, "inherit_velocity")
+        col = layout.column(align=True)
+        col.label(text="Uses the object's bounding box", icon="INFO")
+        if ob.flow_emitter.enabled:
+            col.label(text="Also an emitter: the obstacle clears its own smoke", icon="ERROR")
+
+
 class FLOW_PT_simulation(FlowPanel, bpy.types.Panel):
     bl_label = "Simulation"
     bl_parent_id = "FLOW_PT_main"
@@ -161,6 +185,7 @@ class FLOW_PT_material(FlowPanel, bpy.types.Panel):
 classes = (
     FLOW_PT_main,
     FLOW_PT_emitter,
+    FLOW_PT_obstacle,
     FLOW_PT_simulation,
     FLOW_PT_combustion,
     FLOW_PT_quality,

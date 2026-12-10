@@ -117,6 +117,24 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
                               description="Smoother emitter edges, slightly slower")
 
 
+class FlowObstacleSettings(bpy.types.PropertyGroup):
+    enabled: BoolProperty(
+        name="Flow Obstacle",
+        description="Smoke and fire flow around this object (its bounding box)",
+        default=False,
+    )
+    active: BoolProperty(
+        name="Blocking",
+        description="Keyframe this to switch the obstacle on and off",
+        default=True,
+        options={"ANIMATABLE"},
+    )
+    inherit_velocity: FloatProperty(
+        name="Push Gas", default=1.0, min=0.0, soft_max=2.0,
+        description="How much of the object's motion pushes the gas (0 = still wall even when moving)",
+    )
+
+
 class FlowSceneSettings(bpy.types.PropertyGroup):
     # cache / frames
     cache_dir: StringProperty(name="Cache", subtype="DIR_PATH", default="//flow_cache/")
@@ -186,18 +204,20 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     status: StringProperty(default="", options={"SKIP_SAVE"})
 
 
-classes = (FlowEmitterSettings, FlowSceneSettings)
+classes = (FlowEmitterSettings, FlowObstacleSettings, FlowSceneSettings)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.flow_emitter = bpy.props.PointerProperty(type=FlowEmitterSettings)
+    bpy.types.Object.flow_obstacle = bpy.props.PointerProperty(type=FlowObstacleSettings)
     bpy.types.Scene.flow_smoke = bpy.props.PointerProperty(type=FlowSceneSettings)
 
 
 def unregister():
     del bpy.types.Scene.flow_smoke
+    del bpy.types.Object.flow_obstacle
     del bpy.types.Object.flow_emitter
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

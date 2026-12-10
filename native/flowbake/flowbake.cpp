@@ -50,6 +50,22 @@ struct Emitter
     std::vector<EmitterFrame> frames; // one per baked frame
 };
 
+// A solid box the gas flows around. Blender units, Blender's column-vector
+// matrix convention; converted to Flow's when the box params are built.
+struct ObstacleFrame
+{
+    float matrix[16] = {1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f}; // row-major object->world
+    float center[3] = {0.f, 0.f, 0.f};    // box centre, object space
+    float halfSize[3] = {1.f, 1.f, 1.f};  // object space
+    float vel[3] = {0.f, 0.f, 0.f};       // world space
+    int enabled = 1;
+};
+
+struct Obstacle
+{
+    std::vector<ObstacleFrame> frames; // one per baked frame
+};
+
 struct Scene
 {
     std::string outDir = ".";
@@ -82,6 +98,7 @@ struct Scene
     int exportVelocity = 0;
 
     std::vector<Emitter> emitters;
+    std::vector<Obstacle> obstacles;
 };
 
 static bool parseScene(const char* path, Scene* scene, std::string* err)
@@ -95,6 +112,7 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
     char line[4096];
     int lineNo = 0;
     Emitter* cur = nullptr;
+    Obstacle* curObstacle = nullptr;
     while (fgets(line, sizeof(line), f))
     {
         lineNo++;
@@ -146,6 +164,7 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         }
         else if (!strcmp(key, "emitter"))
         {
+            curObstacle = nullptr;
             scene->emitters.emplace_back();
             cur = &scene->emitters.back();
         }
@@ -173,6 +192,35 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
             cur->frames.push_back(fr);
         }
         else if (!strcmp(key, "end_emitter")) { cur = nullptr; }
+        else if (!strcmp(key, "obstacle"))
+        {
+            cur = nullptr;
+            scene->obstacles.emplace_back();
+            curObstacle = &scene->obstacles.back();
+        }
+        else if (!strcmp(key, "o") && curObstacle)
+        {
+            ObstacleFrame fr;
+            float* m = fr.matrix;
+            int n = sscanf(rest,
+                // 4x4 matrix, centre, half size, velocity, enabled
+                "%f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %f %d",
+                &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], &m[6], &m[7],
+                &m[8], &m[9], &m[10], &m[11], &m[12], &m[13], &m[14], &m[15],
+                &fr.center[0], &fr.center[1], &fr.center[2],
+                &fr.halfSize[0], &fr.halfSize[1], &fr.halfSize[2],
+                &fr.vel[0], &fr.vel[1], &fr.vel[2], &fr.enabled);
+            if (n != 26)
+            {
+                char buf[128];
+                snprintf(buf, sizeof(buf), "scene line %d: expected 26 values after 'o', got %d", lineNo, n);
+                *err = buf;
+                fclose(f);
+                return false;
+            }
+            curObstacle->frames.push_back(fr);
+        }
+        else if (!strcmp(key, "end_obstacle")) { curObstacle = nullptr; }
         else
         {
             fprintf(stderr, "WARN unknown scene key '%s' on line %d\n", key, lineNo);
@@ -413,10 +461,17 @@ static int bake(const Scene& scene)
     std::vector<NvFlowEmitterSphereParams> spheres(scene.emitters.size(), NvFlowEmitterSphereParams_default);
     std::vector<NvFlowEmitterSphereParams*> spherePtrs(scene.emitters.size());
 
+    // Each obstacle is two boxes: one forces the velocity inside it before the
+    // pressure solve (so the solve steers the gas around it), one after it (so
+    // nothing the solve leaves behind leaks through). Both clear the gas inside.
+    std::vector<NvFlowEmitterBoxParams> boxes(scene.obstacles.size() * 2u, NvFlowEmitterBoxParams_default);
+    std::vector<NvFlowEmitterBoxParams*> boxPtrs(boxes.size());
+
     NvFlowGridParams* paramSrc = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.paramSrcNamed);
     NvFlowGridParams* gridParams = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.gridParamsNamed);
 
-    printf("START frames=%d emitters=%zu cell=%g\n", frameCount, scene.emitters.size(), scene.cellSize);
+    printf("START frames=%d emitters=%zu obstacles=%zu cell=%g\n", frameCount, scene.emitters.size(),
+        scene.obstacles.size(), scene.cellSize);
     fflush(stdout);
 
     int result = 0;
@@ -464,17 +519,65 @@ static int bake(const Scene& scene)
             activeEmitters++;
         }
 
+        uint64_t activeBoxes = 0u;
+        for (size_t o = 0u; o < scene.obstacles.size(); o++)
+        {
+            const Obstacle& ob = scene.obstacles[o];
+            if (ob.frames.empty())
+            {
+                continue;
+            }
+            const ObstacleFrame& fr = ob.frames[(size_t)frameIdx < ob.frames.size() ? (size_t)frameIdx : ob.frames.size() - 1u];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                NvFlowEmitterBoxParams& bp = boxes[activeBoxes];
+                bp = NvFlowEmitterBoxParams_default;
+                bp.luid = 100000u + 2u * o + (NvFlowUint64)pass;
+                bp.enabled = fr.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+                bp.layer = 0;
+                // Flow multiplies row vectors (p * M, translation in the last
+                // row): the transpose of Blender's matrix, scaled to Flow units.
+                const float* m = fr.matrix;
+                bp.localToWorld = NvFlowFloat4x4{
+                    m[0] * s, m[4] * s, m[8] * s, 0.f,
+                    m[1] * s, m[5] * s, m[9] * s, 0.f,
+                    m[2] * s, m[6] * s, m[10] * s, 0.f,
+                    m[3] * s, m[7] * s, m[11] * s, 1.f};
+                bp.position = NvFlowFloat3{fr.center[0], fr.center[1], fr.center[2]};
+                bp.halfSize = NvFlowFloat3{fr.halfSize[0], fr.halfSize[1], fr.halfSize[2]};
+                bp.allocationScale = 0.f;  // only act where gas already is
+                bp.velocity = NvFlowFloat3{fr.vel[0] * s, fr.vel[1] * s, fr.vel[2] * s};
+                bp.velocityIsWorldSpace = NV_FLOW_TRUE;
+                bp.applyPostPressure = pass == 1 ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+                // a rate this high replaces the value outright each step
+                const float hard = 1.0e5f;
+                bp.coupleRateVelocity = hard;
+                bp.coupleRateDivergence = 0.f;
+                bp.temperature = 0.f;
+                bp.fuel = 0.f;
+                bp.burn = 0.f;
+                bp.smoke = 0.f;
+                bp.coupleRateTemperature = hard;
+                bp.coupleRateFuel = hard;
+                bp.coupleRateBurn = hard;
+                bp.coupleRateSmoke = hard;
+                boxPtrs[activeBoxes] = &bp;
+                activeBoxes++;
+            }
+        }
+
         NvFlowGridSimulateLayerParams* pSim = &simParams;
         NvFlowGridOffscreenLayerParams* pOffscreen = &offscreenParams;
         NvFlowGridRenderLayerParams* pRender = &renderParams;
 
-        NvFlowDatabaseTypeSnapshot typeSnapshots[4u] = {
+        NvFlowDatabaseTypeSnapshot typeSnapshots[5u] = {
             {version, &NvFlowGridSimulateLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pSim, 1u},
             {version, &NvFlowGridEmitterSphereParams_NvFlowReflectDataType, (NvFlowUint8**)spherePtrs.data(), activeEmitters},
+            {version, &NvFlowGridEmitterBoxParams_NvFlowReflectDataType, (NvFlowUint8**)boxPtrs.data(), activeBoxes},
             {version, &NvFlowGridOffscreenLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pOffscreen, 1u},
             {version, &NvFlowGridRenderLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pRender, 1u}
         };
-        NvFlowDatabaseSnapshot snapshot = {version, typeSnapshots, 4u};
+        NvFlowDatabaseSnapshot snapshot = {version, typeSnapshots, 5u};
         const double absoluteSimTime = (double)(frameIdx + 1) * (double)dt;
         NvFlowGridParamsDescSnapshot descSnapshot = {snapshot, absoluteSimTime, dt, NV_FLOW_FALSE, nullptr, 0u};
         inst.loader.gridParamsInterface.commitParams(paramSrc, &descSnapshot);

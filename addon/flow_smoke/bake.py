@@ -374,6 +374,32 @@ class FLOW_OT_add_emitter(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class FLOW_OT_add_obstacle(bpy.types.Operator):
+    bl_idname = "flow_smoke.add_obstacle"
+    bl_label = "Add Flow Obstacle"
+    bl_description = ("Make the selected objects Flow obstacles, or add a cube obstacle at the "
+                      "3D cursor when nothing is selected")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        selected = [o for o in context.selected_objects if not o.flow_emitter.enabled]
+        if selected:
+            for o in selected:
+                o.flow_obstacle.enabled = True
+            return {"FINISHED"}
+        ob = bpy.data.objects.new("FlowObstacle", None)
+        ob.empty_display_type = "CUBE"
+        ob.empty_display_size = 0.5
+        ob.location = context.scene.cursor.location
+        context.collection.objects.link(ob)
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        ob.flow_obstacle.enabled = True
+        return {"FINISHED"}
+
+
 class FLOW_OT_check_gpu(bpy.types.Operator):
     bl_idname = "flow_smoke.check_gpu"
     bl_label = "Check GPU"
@@ -449,6 +475,7 @@ classes = (
     FLOW_OT_load,
     FLOW_OT_update_material,
     FLOW_OT_add_emitter,
+    FLOW_OT_add_obstacle,
     FLOW_OT_check_gpu,
     FlowPreferences,
 )

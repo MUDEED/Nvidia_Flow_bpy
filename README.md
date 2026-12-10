@@ -48,11 +48,16 @@ needs installing.
 1. 3D View sidebar (`N`) → **Flow** tab → **Add Flow Emitter** (Fire, Smoke or
    Fire + Smoke). Any mesh can also be an emitter: tick *is a Flow Emitter*.
    Emitters are spheres sized from the object.
-2. Choose a cache folder and a **Voxel Size**. Start around 0.02 m, then go
+2. Optional: select objects the gas should flow around and click
+   **Add Flow Obstacle**, or click it with nothing selected to add a cube
+   obstacle. An obstacle is the object's bounding box. It follows the
+   object's animated position, rotation and scale, and pushes the gas when it
+   moves. A flat plane works as a thin wall.
+3. Choose a cache folder and a **Voxel Size**. Start around 0.02 m, then go
    smaller for more detail.
-3. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
+4. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
    **Cancel** to stop. The volume shows up after the first frame.
-4. Render. Use the **Material** panel to adjust density, flame strength and
+5. Render. Use the **Material** panel to adjust density, flame strength and
    temperature.
 
 ### Laptop tips
@@ -74,6 +79,15 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows.ps1
 # -> dist\flow_smoke-0.1.0-windows-x64.zip
 ```
 
+To repackage after changing only the Python files, or after rebuilding
+`flowbake` yourself:
+
+```powershell
+python scripts\make_zip.py                          # -> dist\flow_smoke-<version>-windows-x64.zip
+python scripts\make_zip.py --out addon\flow_smoke.zip
+python scripts\make_zip.py --no-bin                 # Python files only
+```
+
 Every push builds this zip on GitHub Actions (`windows-2022`) and also runs
 the Linux tests.
 
@@ -86,6 +100,7 @@ the Linux tests.
 | `native/tests/` | Builds real NanoVDB grids, writes them to `.fbk`, converts to `.vdb` and checks every voxel |
 | `tests/run_e2e.py` | Full add-on test inside Blender (`pip install bpy`) with a stand-in solver |
 | `scripts/build_windows.ps1` | Fetches and builds Flow (pinned commit) and `flowbake`, then packages the zip |
+| `scripts/make_zip.py` | Packages the add-on, `flowbake` and Flow's DLLs into the extension zip |
 
 ## Status
 
@@ -104,7 +119,8 @@ includes how emitter settings, units and the default physics values feel. If
 something looks wrong, send `flowbake.log` from the cache folder.
 
 **Not done yet:** mesh-shaped emitters (Flow has mesh, box and texture
-emitters; only spheres are wired up), collisions, a live viewport preview,
+emitters; only spheres are wired up), mesh-shaped obstacles (obstacles are
+bounding boxes), a live viewport preview,
 and Linux packaging.
 
 ## License
