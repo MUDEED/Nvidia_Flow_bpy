@@ -11,19 +11,48 @@ from bpy.props import (
 
 EMITTER_PRESETS = {
     "FIRE": dict(temperature=2.0, fuel=0.8, smoke=0.0, burn=0.0,
-                 couple_temperature=2.0, couple_fuel=2.0, couple_smoke=0.0),
+                 couple_temperature=2.0, couple_fuel=2.0, couple_smoke=0.0, couple_burn=0.0),
     "SMOKE": dict(temperature=1.0, fuel=0.0, smoke=1.0, burn=0.0,
-                  couple_temperature=2.0, couple_fuel=0.0, couple_smoke=2.0),
+                  couple_temperature=2.0, couple_fuel=0.0, couple_smoke=2.0, couple_burn=0.0),
     "FIRE_SMOKE": dict(temperature=2.0, fuel=0.8, smoke=0.6, burn=0.0,
-                       couple_temperature=2.0, couple_fuel=2.0, couple_smoke=2.0),
+                       couple_temperature=2.0, couple_fuel=2.0, couple_smoke=2.0, couple_burn=0.0),
 }
 
 
+# Flow only applies an emitter value when its coupling rate is above zero, so
+# a value typed in while its "Emission Strength" is 0 would be ignored.
+EMITTED_CHANNELS = ("temperature", "fuel", "smoke", "burn")
+DEFAULT_COUPLE_RATE = 2.0
+_applying_preset = False
+
+
 def _apply_preset(self, context):
+    global _applying_preset
     values = EMITTER_PRESETS.get(self.preset)
     if values:
-        for key, value in values.items():
-            setattr(self, key, value)
+        _applying_preset = True
+        try:
+            for key, value in values.items():
+                setattr(self, key, value)
+        finally:
+            _applying_preset = False
+
+
+def _value_edited(channel):
+    def update(self, context):
+        if _applying_preset:
+            return
+        if getattr(self, channel) > 0.0 and getattr(self, "couple_" + channel) <= 0.0:
+            setattr(self, "couple_" + channel, DEFAULT_COUPLE_RATE)
+        if self.preset != "CUSTOM":
+            self.preset = "CUSTOM"
+    return update
+
+
+def ignored_channels(em):
+    """Channels with a value set that Flow ignores because their coupling is 0."""
+    return [c for c in EMITTED_CHANNELS
+            if getattr(em, c) > 0.0 and getattr(em, "couple_" + c) <= 0.0]
 
 
 class FlowEmitterSettings(bpy.types.PropertyGroup):
@@ -58,11 +87,14 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
         default="AUTO",
     )
     radius: FloatProperty(name="Radius", default=0.25, min=0.001, unit="LENGTH", options={"ANIMATABLE"})
-    temperature: FloatProperty(name="Temperature", default=2.0, min=0.0, soft_max=10.0, options={"ANIMATABLE"})
-    fuel: FloatProperty(name="Fuel", default=0.8, min=0.0, soft_max=5.0, options={"ANIMATABLE"})
-    smoke: FloatProperty(name="Smoke", default=0.0, min=0.0, soft_max=5.0, options={"ANIMATABLE"})
+    temperature: FloatProperty(name="Temperature", default=2.0, min=0.0, soft_max=10.0, options={"ANIMATABLE"},
+                               update=_value_edited("temperature"))
+    fuel: FloatProperty(name="Fuel", default=0.8, min=0.0, soft_max=5.0, options={"ANIMATABLE"},
+                        update=_value_edited("fuel"))
+    smoke: FloatProperty(name="Smoke", default=0.0, min=0.0, soft_max=5.0, options={"ANIMATABLE"},
+                         update=_value_edited("smoke"))
     burn: FloatProperty(name="Burn", default=0.0, min=0.0, soft_max=5.0, options={"ANIMATABLE"},
-                        description="Directly inject flame")
+                        description="Directly inject flame", update=_value_edited("burn"))
     velocity: FloatVectorProperty(
         name="Velocity", subtype="VELOCITY", size=3, default=(0.0, 0.0, 4.0),
         description="Initial velocity in world space (m/s)", options={"ANIMATABLE"},
@@ -73,10 +105,14 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
     )
     couple_velocity: FloatProperty(name="Velocity", default=2.0, min=0.0, soft_max=20.0,
                                    description="How strongly the emitter forces its velocity (per second)")
-    couple_temperature: FloatProperty(name="Temperature", default=2.0, min=0.0, soft_max=20.0)
-    couple_fuel: FloatProperty(name="Fuel", default=2.0, min=0.0, soft_max=20.0)
-    couple_smoke: FloatProperty(name="Smoke", default=0.0, min=0.0, soft_max=20.0)
-    couple_burn: FloatProperty(name="Burn", default=0.0, min=0.0, soft_max=20.0)
+    couple_temperature: FloatProperty(name="Temperature", default=2.0, min=0.0, soft_max=20.0,
+                                      description="How strongly Temperature is forced (per second). 0 = ignored")
+    couple_fuel: FloatProperty(name="Fuel", default=2.0, min=0.0, soft_max=20.0,
+                               description="How strongly Fuel is forced (per second). 0 = ignored")
+    couple_smoke: FloatProperty(name="Smoke", default=0.0, min=0.0, soft_max=20.0,
+                                description="How strongly Smoke is forced (per second). 0 = ignored")
+    couple_burn: FloatProperty(name="Burn", default=0.0, min=0.0, soft_max=20.0,
+                               description="How strongly Burn is forced (per second). 0 = ignored")
     multisample: BoolProperty(name="Multisample", default=False,
                               description="Smoother emitter edges, slightly slower")
 

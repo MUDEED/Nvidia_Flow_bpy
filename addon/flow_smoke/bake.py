@@ -30,6 +30,40 @@ def flowbake_path(context):
     return os.path.join(ADDON_DIR, "bin", EXE_NAME)
 
 
+FLOW_DLLS = ("nvflow.dll", "nvflowext.dll") if sys.platform == "win32" else ("libnvflow.so", "libnvflowext.so")
+
+
+_MISSING_DLLS = ("nvflow.dll / nvflowext.dll not found next to flowbake (%s). Copy them there "
+                 "or set 'Flow DLL folder' in the add-on preferences")
+
+
+def _has_flow_dlls(folder):
+    return bool(folder) and all(os.path.isfile(os.path.join(folder, n)) for n in FLOW_DLLS)
+
+
+def flow_dll_dir(context, exe):
+    """Folder holding nvflow/nvflowext for this flowbake, or None if not found.
+
+    Checked in order: next to the exe, the folder set in the preferences, the
+    add-on's bin folder, and the Flow build folder of a repo checkout (for an
+    exe built by scripts/build_windows.ps1 into _build/flowbake/Release)."""
+    exe_dir = os.path.dirname(exe)
+    candidates = [exe_dir]
+    p = prefs(context)
+    if p and p.flow_dll_dir:
+        candidates.insert(0, os.path.normpath(bpy.path.abspath(p.flow_dll_dir)))
+    candidates.append(os.path.join(ADDON_DIR, "bin"))
+    for up in (2, 3):  # <repo>/_build/flowbake[/Release]/flowbake.exe
+        repo = os.path.normpath(os.path.join(exe_dir, *[".."] * up))
+        candidates.append(os.path.join(repo, "_deps", "physx", "flow", "_build",
+                                       "windows-x86_64" if sys.platform == "win32" else "linux-x86_64",
+                                       "release"))
+    for folder in candidates:
+        if _has_flow_dlls(folder):
+            return folder
+    return None
+
+
 def cache_dir(context):
     path = bpy.path.abspath(context.scene.flow_smoke.cache_dir)
     if path.startswith("//") or not os.path.isabs(path):
@@ -38,9 +72,15 @@ def cache_dir(context):
     return os.path.normpath(path)
 
 
-def _popen_kwargs(exe):
+def _popen_kwargs(exe, dll_dir=None):
     kw = dict(stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
               cwd=os.path.dirname(exe), errors="replace")
+    if dll_dir and os.path.normcase(dll_dir) != os.path.normcase(os.path.dirname(exe)):
+        # Flow loads its libraries by bare name: put their folder on the search path
+        env = dict(os.environ)
+        var = "PATH" if sys.platform == "win32" else "LD_LIBRARY_PATH"
+        env[var] = dll_dir + os.pathsep + env.get(var, "")
+        kw["env"] = env
     if sys.platform == "win32":
         kw["creationflags"] = subprocess.CREATE_NO_WINDOW
     return kw
@@ -49,8 +89,10 @@ def _popen_kwargs(exe):
 # ------------------------------------------------------------------ job ----
 
 class BakeJob:
-    def __init__(self, exe, scene_path, out_dir, start, end, keep_raw, density_scale):
+    def __init__(self, exe, scene_path, out_dir, start, end, keep_raw, density_scale, dll_dir=None,
+                 bake_id=None):
         self.messages = queue.Queue()
+        self.bake_id = volume.new_bake_id() if bake_id is None else bake_id
         self.out_dir = out_dir
         self.start = start
         self.end = end
@@ -60,7 +102,7 @@ class BakeJob:
         self.done = False
         self.vdb = fbk.import_openvdb()
         self.gpu = ""
-        self.proc = subprocess.Popen([exe, scene_path], **_popen_kwargs(exe))
+        self.proc = subprocess.Popen([exe, scene_path], **_popen_kwargs(exe, dll_dir))
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -82,7 +124,7 @@ class BakeJob:
                         parts = line.split()
                         frame, total = int(parts[1]), int(parts[2])
                         src = os.path.join(self.out_dir, "flow_%06d.fbk" % frame)
-                        dst = os.path.join(self.out_dir, volume.vdb_name(frame))
+                        dst = os.path.join(self.out_dir, volume.vdb_name(frame, self.bake_id))
                         try:
                             fbk.fbk_to_vdb(self.vdb, src, dst, density_scale=self.density_scale)
                             if not self.keep_raw:
@@ -146,6 +188,10 @@ class FLOW_OT_bake(bpy.types.Operator):
             self.report({"ERROR"}, "flowbake not found at %s. Install the Windows build of the add-on "
                                    "or set the path in the add-on preferences" % exe)
             return {"CANCELLED"}
+        dll_dir = flow_dll_dir(context, exe)
+        if dll_dir is None:
+            self.report({"ERROR"}, _MISSING_DLLS % os.path.dirname(exe))
+            return {"CANCELLED"}
         if fbk.import_openvdb() is None:
             self.report({"ERROR"}, "This Blender build has no OpenVDB Python module (openvdb/pyopenvdb)")
             return {"CANCELLED"}
@@ -168,7 +214,8 @@ class FLOW_OT_bake(bpy.types.Operator):
         start, end, count = scene_export.write_scene_file(scene_path, scene, out_dir, device)
 
         try:
-            _job = BakeJob(exe, scene_path, out_dir, start, end, s.keep_raw, s.density_scale)
+            _job = BakeJob(exe, scene_path, out_dir, start, end, s.keep_raw, s.density_scale,
+                           dll_dir=dll_dir)
         except OSError as ex:
             self.report({"ERROR"}, "Could not start flowbake: %s" % ex)
             return {"CANCELLED"}
@@ -207,7 +254,8 @@ class FLOW_OT_bake(bpy.types.Operator):
 
         # show the volume as soon as the first frame exists
         if not self._loaded_preview and s.progress > 0.0:
-            if volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end):
+            if volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end,
+                                           _job.bake_id):
                 self._loaded_preview = True
 
         _redraw(context)
@@ -217,7 +265,7 @@ class FLOW_OT_bake(bpy.types.Operator):
         _, code, errors, frames = finished
         context.window_manager.event_timer_remove(self._timer)
         s.is_baking = False
-        volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end)
+        volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end, _job.bake_id)
         elapsed = time.time() - self._started
         if _job.cancelled:
             s.status = "Cancelled after %d frames" % frames
@@ -280,12 +328,9 @@ class FLOW_OT_load(bpy.types.Operator):
 
     def execute(self, context):
         out_dir = cache_dir(context)
-        files = sorted(glob.glob(os.path.join(out_dir, "flow_*.vdb")))
-        if not files:
+        if volume.ensure_volume_object(context, out_dir) is None:
             self.report({"ERROR"}, "No VDB files in %s" % out_dir)
             return {"CANCELLED"}
-        frames = [int(os.path.basename(f)[5:11]) for f in files]
-        volume.ensure_volume_object(context, out_dir, min(frames), max(frames))
         return {"FINISHED"}
 
 
@@ -339,7 +384,11 @@ class FLOW_OT_check_gpu(bpy.types.Operator):
         if not os.path.isfile(exe):
             self.report({"ERROR"}, "flowbake not found at %s" % exe)
             return {"CANCELLED"}
-        kw = _popen_kwargs(exe)
+        dll_dir = flow_dll_dir(context, exe)
+        if dll_dir is None:
+            self.report({"ERROR"}, _MISSING_DLLS % os.path.dirname(exe))
+            return {"CANCELLED"}
+        kw = _popen_kwargs(exe, dll_dir)
         kw.pop("bufsize")
         try:
             proc = subprocess.run([exe, "--devices"], timeout=60, **kw)
@@ -362,6 +411,11 @@ class FlowPreferences(bpy.types.AddonPreferences):
         name="flowbake executable", subtype="FILE_PATH", default="",
         description="Leave empty to use the one bundled with the add-on",
     )
+    flow_dll_dir: bpy.props.StringProperty(
+        name="Flow DLL folder", subtype="DIR_PATH", default="",
+        description="Folder with nvflow.dll and nvflowext.dll, when they are not next to "
+                    "flowbake.exe (e.g. _deps\\physx\\flow\\_build\\windows-x86_64\\release)",
+    )
     device_index: bpy.props.IntProperty(
         name="GPU Index", default=-1, min=-1,
         description="-1 = Auto (picks the discrete NVIDIA GPU, not the laptop's integrated one). "
@@ -371,6 +425,17 @@ class FlowPreferences(bpy.types.AddonPreferences):
     def draw(self, context):
         col = self.layout.column()
         col.prop(self, "flowbake_path")
+        col.prop(self, "flow_dll_dir")
+        exe = flowbake_path(context)
+        if os.path.isfile(exe):
+            dll_dir = flow_dll_dir(context, exe)
+            if dll_dir:
+                col.label(text="Flow DLLs: " + dll_dir, icon="CHECKMARK")
+            else:
+                col.label(text="nvflow.dll / nvflowext.dll not found - set the Flow DLL folder",
+                          icon="ERROR")
+        elif self.flowbake_path:
+            col.label(text="flowbake not found at " + exe, icon="ERROR")
         row = col.row()
         row.prop(self, "device_index")
         row.operator(FLOW_OT_check_gpu.bl_idname)

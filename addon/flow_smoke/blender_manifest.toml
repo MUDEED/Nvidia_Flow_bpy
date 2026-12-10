@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "flow_smoke"
 version = "0.1.0"
 name = "Flow GPU Smoke"
-tagline = "Sparse GPU smoke and fire baking with the open-source NVIDIA Flow solver"
+tagline = "Sparse GPU smoke and fire baking with NVIDIA Flow"
 maintainer = "MUDEED"
 type = "add-on"
 
@@ -22,7 +22,7 @@ copyright = [
 platforms = ["windows-x64"]
 
 [permissions]
-files = "Writes simulation caches and runs the bundled flowbake.exe solver"
+files = "Writes simulation caches and runs the bundled flowbake solver"
 
 [build]
 paths_exclude_pattern = [

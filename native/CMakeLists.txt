@@ -10,7 +10,7 @@ if(NOT EXISTS "${FLOW_SDK_DIR}/include/nvflowext/NvFlowLoader.h")
 endif()
 
 # flowbake only uses Flow's headers: nvflow.dll / nvflowext.dll are loaded at
-# runtime from the folder next to the executable.
+# runtime from the folder next to the executable (copied there after the build).
 add_executable(flowbake flowbake/flowbake.cpp flowbake/FbkWriter.h flowbake/VulkanQuery.h)
 target_include_directories(flowbake PRIVATE
   flowbake
@@ -26,6 +26,22 @@ if(MSVC)
 else()
   target_link_libraries(flowbake PRIVATE ${CMAKE_DL_LIBS})
 endif()
+
+# Copy Flow's libraries next to the built exe, so it runs straight from the
+# build folder (e.g. when the add-on's "flowbake executable" points here).
+if(WIN32)
+  set(FLOW_LIB_DIR "${FLOW_SDK_DIR}/_build/windows-x86_64/release")
+  set(FLOW_LIBS nvflow.dll nvflowext.dll)
+else()
+  set(FLOW_LIB_DIR "${FLOW_SDK_DIR}/_build/linux-x86_64/release")
+  set(FLOW_LIBS libnvflow.so libnvflowext.so)
+endif()
+foreach(lib ${FLOW_LIBS})
+  if(EXISTS "${FLOW_LIB_DIR}/${lib}")
+    add_custom_command(TARGET flowbake POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${FLOW_LIB_DIR}/${lib}" "$<TARGET_FILE_DIR:flowbake>")
+  endif()
+endforeach()
 
 # Optional test: needs NanoVDB headers (openvdb/nanovdb) to build real grids.
 set(NANOVDB_INCLUDE_DIR "" CACHE PATH "Folder containing nanovdb/NanoVDB.h (for tests)")
