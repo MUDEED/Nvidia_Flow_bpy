@@ -54,7 +54,10 @@ $FlowBin = Join-Path $Flow "_build\windows-x86_64\release"
 if (-not $SkipFlowBuild -or -not (Test-Path (Join-Path $FlowBin "nvflowext.dll"))) {
     Write-Host "== Building NVIDIA Flow (debug + release, this takes a while)"
     Push-Location $Flow
-    try { Invoke-Checked { cmd /c build.bat } "Flow build.bat" } finally { Pop-Location }
+    # full path: cmd won't find build.bat in the current folder when
+    # NoDefaultCurrentDirectoryInExePath is set
+    $FlowBuildBat = Join-Path $Flow "build.bat"
+    try { Invoke-Checked { cmd /c "`"$FlowBuildBat`"" } "Flow build.bat" } finally { Pop-Location }
 }
 foreach ($dll in "nvflow.dll", "nvflowext.dll") {
     if (-not (Test-Path (Join-Path $FlowBin $dll))) { throw "Flow build did not produce $dll in $FlowBin" }
@@ -87,6 +90,16 @@ $Dist = Join-Path $Repo "dist"
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 $Zip = Join-Path $Dist "flow_smoke-$Version-windows-x64.zip"
 if (Test-Path $Zip) { Remove-Item -Force $Zip }
-# manifest must sit at the root of the zip for "Install from Disk"
-Compress-Archive -Path (Join-Path $Stage "*") -DestinationPath $Zip
+# manifest must sit at the root of the zip for "Install from Disk". Written
+# with .NET directly: Windows PowerShell's Compress-Archive stores entry names
+# with backslashes, which the zip format does not allow.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$Archive = [System.IO.Compression.ZipFile]::Open($Zip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($File in Get-ChildItem -Recurse -File $Stage) {
+        $Entry = $File.FullName.Substring($Stage.Length + 1).Replace("\", "/")
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $File.FullName, $Entry,
+            [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+    }
+} finally { $Archive.Dispose() }
 Write-Host "== Done: $Zip"

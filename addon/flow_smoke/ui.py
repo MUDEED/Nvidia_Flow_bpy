@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import bake
+from . import bake, properties
 
 
 class FlowPanel:
@@ -67,6 +67,8 @@ class FLOW_PT_emitter(FlowPanel, bpy.types.Panel):
         col.prop(em, "fuel")
         col.prop(em, "smoke")
         col.prop(em, "burn")
+        for channel in properties.ignored_channels(em):
+            layout.label(text="%s is ignored: its Emission Strength is 0" % channel.title(), icon="ERROR")
         layout.prop(em, "velocity")
         layout.prop(em, "inherit_velocity")
         layout.prop(em, "multisample")
