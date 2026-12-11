@@ -4,8 +4,19 @@
 import bpy
 
 
-def emitter_objects(scene):
-    return [ob for ob in scene.objects if ob.flow_emitter.enabled]
+def _sim_collections(scene):
+    return {sim.emitter_collection for sim in scene.flow_smoke.simulations if sim.emitter_collection}
+
+
+def emitter_objects(scene, sim):
+    """Enabled emitters of one simulation: the objects in its emitter collection, or,
+    with no collection set, every emitter that is not in another simulation's collection."""
+    if sim.emitter_collection is not None:
+        return [ob for ob in sim.emitter_collection.all_objects if ob.flow_emitter.enabled]
+    claimed = set()
+    for coll in _sim_collections(scene):
+        claimed.update(o.name for o in coll.all_objects)
+    return [ob for ob in scene.objects if ob.flow_emitter.enabled and ob.name not in claimed]
 
 
 def _radius(ob, em):
@@ -19,8 +30,7 @@ def _radius(ob, em):
     return r if r > 0.0 else em.radius
 
 
-def frame_range(scene):
-    s = scene.flow_smoke
+def frame_range(scene, s):
     if s.use_scene_range:
         return scene.frame_start, scene.frame_end
     return s.frame_start, max(s.frame_start, s.frame_end)
@@ -47,11 +57,11 @@ def sample_emitters(scene, emitters, start, end, progress=None):
     return samples
 
 
-def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
-    s = scene.flow_smoke
-    start, end = frame_range(scene)
+def write_scene_file(path, scene, s, out_dir, device_index=-1, progress=None):
+    """Writes the flowbake scene file for simulation ``s``."""
+    start, end = frame_range(scene, s)
     fps = scene.render.fps / scene.render.fps_base
-    emitters = emitter_objects(scene)
+    emitters = emitter_objects(scene, s)
     samples = sample_emitters(scene, emitters, start, end, progress)
 
     lines = [

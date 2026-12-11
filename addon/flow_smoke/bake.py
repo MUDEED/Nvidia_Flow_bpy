@@ -12,7 +12,7 @@ import time
 
 import bpy
 
-from . import fbk, scene_export, volume
+from . import fbk, freeze, scene_export, volume
 
 ADDON_DIR = os.path.dirname(os.path.abspath(__file__))
 EXE_NAME = "flowbake.exe" if sys.platform == "win32" else "flowbake"
@@ -64,12 +64,36 @@ def flow_dll_dir(context, exe):
     return None
 
 
-def cache_dir(context):
-    path = bpy.path.abspath(context.scene.flow_smoke.cache_dir)
+def _abs_dir(path, fallback):
+    path = bpy.path.abspath(path)
     if path.startswith("//") or not os.path.isabs(path):
         # unsaved .blend: fall back to the temp directory
-        path = os.path.join(bpy.app.tempdir or os.path.expanduser("~"), "flow_cache")
+        path = os.path.join(bpy.app.tempdir or os.path.expanduser("~"), fallback)
     return os.path.normpath(path)
+
+
+def cache_dir(context, sim):
+    """Live cache folder of one simulation: <cache root>/<simulation name>."""
+    root = _abs_dir(context.scene.flow_smoke.cache_dir, "flow_cache")
+    return os.path.join(root, freeze.safe_name(sim.name))
+
+
+def assets_dir(context):
+    return _abs_dir(context.scene.flow_smoke.assets_dir, "flow_assets")
+
+
+def active_sim(context):
+    return context.scene.flow_smoke.active
+
+
+def ensure_active_sim(context):
+    """The active simulation, creating a first one if the scene has none."""
+    s = context.scene.flow_smoke
+    if not s.simulations:
+        sim = s.simulations.add()
+        sim.name = "Smoke"
+        s.active_index = 0
+    return s.active
 
 
 def _popen_kwargs(exe, dll_dir=None):
@@ -167,95 +191,149 @@ def _redraw(context):
                 area.tag_redraw()
 
 
+def _clear_cache(out_dir):
+    for pattern in ("flow_*.vdb", "flow_*.fbk", "flow_*.tmp", "flow_*.tmp.vdb"):
+        for path in glob.glob(os.path.join(out_dir, pattern)):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 class FLOW_OT_bake(bpy.types.Operator):
     bl_idname = "flow_smoke.bake"
-    bl_label = "Bake Flow Smoke"
-    bl_description = "Simulate all Flow emitters on the GPU and write a VDB sequence"
+    bl_label = "Bake"
+    bl_description = "Simulate on the GPU and write a VDB sequence"
+
+    all: bpy.props.BoolProperty(
+        name="All Simulations", default=False,
+        description="Bake every simulation one after another (the GPU runs one at a time)",
+    )
 
     _timer = None
+
+    @classmethod
+    def description(cls, context, properties):
+        if properties.all:
+            return "Bake every simulation in the list, one after another"
+        return "Bake the active simulation on the GPU and write its VDB sequence"
 
     @classmethod
     def poll(cls, context):
         return not is_running()
 
     def execute(self, context):
-        global _job
         scene = context.scene
-        s = scene.flow_smoke
-
         exe = flowbake_path(context)
         if not os.path.isfile(exe):
             self.report({"ERROR"}, "flowbake not found at %s. Install the Windows build of the add-on "
                                    "or set the path in the add-on preferences" % exe)
             return {"CANCELLED"}
-        dll_dir = flow_dll_dir(context, exe)
-        if dll_dir is None:
+        self._dll_dir = flow_dll_dir(context, exe)
+        if self._dll_dir is None:
             self.report({"ERROR"}, _MISSING_DLLS % os.path.dirname(exe))
             return {"CANCELLED"}
         if fbk.import_openvdb() is None:
             self.report({"ERROR"}, "This Blender build has no OpenVDB Python module (openvdb/pyopenvdb)")
             return {"CANCELLED"}
-        if not scene_export.emitter_objects(scene):
-            self.report({"ERROR"}, "No Flow emitters. Select an object and enable 'Flow Emitter'")
+        self._exe = exe
+
+        ensure_active_sim(context)
+        sims = list(scene.flow_smoke.simulations) if self.all else [scene.flow_smoke.active]
+        names = [sim.name for sim in sims]
+        if len(set(freeze.safe_name(n) for n in names)) != len(names):
+            self.report({"ERROR"}, "Two simulations share a name; rename one so their caches don't clash")
+            return {"CANCELLED"}
+        self._queue = []
+        for sim in sims:
+            if scene_export.emitter_objects(scene, sim):
+                self._queue.append(sim.name)
+            elif not self.all:
+                self.report({"ERROR"}, "'%s' has no Flow emitters. Add one, or set its Emitters "
+                                       "collection" % sim.name)
+                return {"CANCELLED"}
+            else:
+                sim.status = "Skipped: no emitters"
+        if not self._queue:
+            self.report({"ERROR"}, "No simulation has Flow emitters")
             return {"CANCELLED"}
 
-        out_dir = cache_dir(context)
-        os.makedirs(out_dir, exist_ok=True)
-        for pattern in ("flow_*.vdb", "flow_*.fbk", "flow_*.tmp", "flow_*.tmp.vdb"):
-            for path in glob.glob(os.path.join(out_dir, pattern)):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-
-        scene_path = os.path.join(out_dir, "scene.txt")
-        p = prefs(context)
-        device = p.device_index if p else -1
-        start, end, count = scene_export.write_scene_file(scene_path, scene, out_dir, device)
-
-        try:
-            _job = BakeJob(exe, scene_path, out_dir, start, end, s.keep_raw, s.density_scale,
-                           dll_dir=dll_dir)
-        except OSError as ex:
-            self.report({"ERROR"}, "Could not start flowbake: %s" % ex)
+        self._done = []
+        if not self._start_next(context):
             return {"CANCELLED"}
-
-        s.is_baking = True
-        s.progress = 0.0
-        s.status = "Starting GPU solver..."
-        self._started = time.time()
-        self._loaded_preview = False
         wm = context.window_manager
         self._timer = wm.event_timer_add(0.25, window=context.window)
         wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
 
+    def _sim(self, context, name):
+        return context.scene.flow_smoke.simulations.get(name)
+
+    def _start_next(self, context):
+        global _job
+        while self._queue:
+            name = self._queue.pop(0)
+            sim = self._sim(context, name)
+            if sim is None:
+                continue
+            out_dir = cache_dir(context, sim)
+            os.makedirs(out_dir, exist_ok=True)
+            _clear_cache(out_dir)
+            scene_path = os.path.join(out_dir, "scene.txt")
+            p = prefs(context)
+            device = p.device_index if p else -1
+            start, end, _ = scene_export.write_scene_file(scene_path, context.scene, sim, out_dir, device)
+            try:
+                _job = BakeJob(self._exe, scene_path, out_dir, start, end, sim.keep_raw, sim.density_scale,
+                               dll_dir=self._dll_dir)
+            except OSError as ex:
+                self.report({"ERROR"}, "Could not start flowbake: %s" % ex)
+                _job = None
+                return False
+            _job.sim_name = name
+            sim.is_baking = True
+            sim.progress = 0.0
+            sim.status = "Starting GPU solver..."
+            self._started = time.time()
+            self._loaded_preview = False
+            return True
+        return False
+
+    def _cancel_all(self, context):
+        self._queue = []
+        if _job is not None:
+            _job.cancel()
+            sim = self._sim(context, _job.sim_name)
+            if sim is not None:
+                sim.status = "Cancelling..."
+
     def modal(self, context, event):
         global _job
-        s = context.scene.flow_smoke
         if event.type == "ESC" and event.value == "PRESS":
-            _job.cancel()
-            s.status = "Cancelling..."
+            self._cancel_all(context)
         if event.type != "TIMER":
             return {"PASS_THROUGH"}
+        if _job is None:  # cancelled from the Cancel button between jobs
+            context.window_manager.event_timer_remove(self._timer)
+            return {"FINISHED"}
 
+        sim = self._sim(context, _job.sim_name)
         finished = None
         while True:
             try:
                 msg = _job.messages.get_nowait()
             except queue.Empty:
                 break
-            if msg[0] == "progress":
-                s.progress, s.status = msg[1], msg[2]
+            if msg[0] == "progress" and sim is not None:
+                sim.progress, sim.status = msg[1], msg[2]
             elif msg[0] == "error":
                 self.report({"WARNING"}, msg[1])
             elif msg[0] == "finished":
                 finished = msg
 
         # show the volume as soon as the first frame exists
-        if not self._loaded_preview and s.progress > 0.0:
-            if volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end,
-                                           _job.bake_id):
+        if sim is not None and not self._loaded_preview and sim.progress > 0.0:
+            if volume.ensure_volume_object(context, sim, _job.out_dir, _job.start, _job.end, _job.bake_id):
                 self._loaded_preview = True
 
         _redraw(context)
@@ -263,22 +341,27 @@ class FLOW_OT_bake(bpy.types.Operator):
             return {"PASS_THROUGH"}
 
         _, code, errors, frames = finished
-        context.window_manager.event_timer_remove(self._timer)
-        s.is_baking = False
-        volume.ensure_volume_object(context, _job.out_dir, _job.start, _job.end, _job.bake_id)
-        elapsed = time.time() - self._started
-        if _job.cancelled:
-            s.status = "Cancelled after %d frames" % frames
-            self.report({"WARNING"}, s.status)
-        elif code != 0 or errors:
-            detail = errors[0] if errors else "exit code %d" % code
-            s.status = "Failed: %s (see flowbake.log in the cache folder)" % detail
-            self.report({"ERROR"}, s.status)
-        else:
-            s.progress = 1.0
-            s.status = "Baked %d frames in %.1fs" % (frames, elapsed)
-            self.report({"INFO"}, s.status)
+        cancelled = _job.cancelled
+        if sim is not None:
+            sim.is_baking = False
+            volume.ensure_volume_object(context, sim, _job.out_dir, _job.start, _job.end, _job.bake_id)
+            elapsed = time.time() - self._started
+            if cancelled:
+                sim.status = "Cancelled after %d frames" % frames
+                self.report({"WARNING"}, "%s: %s" % (sim.name, sim.status))
+            elif code != 0 or errors:
+                detail = errors[0] if errors else "exit code %d" % code
+                sim.status = "Failed: %s (see flowbake.log in the cache folder)" % detail
+                self.report({"ERROR"}, "%s: %s" % (sim.name, sim.status))
+            else:
+                sim.progress = 1.0
+                sim.status = "Baked %d frames in %.1fs" % (frames, elapsed)
+                self.report({"INFO"}, "%s: %s" % (sim.name, sim.status))
         _job = None
+        if not cancelled and self._start_next(context):
+            _redraw(context)
+            return {"PASS_THROUGH"}
+        context.window_manager.event_timer_remove(self._timer)
         _redraw(context)
         return {"FINISHED"}
 
@@ -286,6 +369,7 @@ class FLOW_OT_bake(bpy.types.Operator):
 class FLOW_OT_cancel(bpy.types.Operator):
     bl_idname = "flow_smoke.cancel"
     bl_label = "Cancel Bake"
+    bl_description = "Stop the running bake (and any simulations still queued by Bake All)"
 
     @classmethod
     def poll(cls, context):
@@ -293,64 +377,212 @@ class FLOW_OT_cancel(bpy.types.Operator):
 
     def execute(self, context):
         _job.cancel()
-        context.scene.flow_smoke.status = "Cancelling..."
+        # the bake operator sees the cancelled job and does not start the next one
+        sim = context.scene.flow_smoke.simulations.get(getattr(_job, "sim_name", ""))
+        if sim is not None:
+            sim.status = "Cancelling..."
         return {"FINISHED"}
 
 
 class FLOW_OT_free(bpy.types.Operator):
     bl_idname = "flow_smoke.free"
     bl_label = "Free Bake"
-    bl_description = "Delete the baked VDB files in the cache folder"
+    bl_description = "Delete the active simulation's live cache and its Volume object (frozen copies stay)"
 
     @classmethod
     def poll(cls, context):
-        return not is_running()
+        return not is_running() and active_sim(context) is not None
 
     def execute(self, context):
-        out_dir = cache_dir(context)
+        sim = active_sim(context)
+        out_dir = cache_dir(context, sim)
         removed = 0
         for pattern in ("flow_*.vdb", "flow_*.fbk"):
             for path in glob.glob(os.path.join(out_dir, pattern)):
                 os.remove(path)
                 removed += 1
-        ob = bpy.data.objects.get(volume.VOLUME_NAME)
-        if ob is not None:
-            bpy.data.objects.remove(ob)
-        context.scene.flow_smoke.status = "Removed %d files" % removed
-        context.scene.flow_smoke.progress = 0.0
+        if sim.volume_object is not None:
+            bpy.data.objects.remove(sim.volume_object)
+            sim.volume_object = None
+        sim.last_bake_id = ""
+        sim.status = "Removed %d files" % removed
+        sim.progress = 0.0
         return {"FINISHED"}
 
 
 class FLOW_OT_load(bpy.types.Operator):
     bl_idname = "flow_smoke.load"
     bl_label = "Load Cache"
-    bl_description = "(Re)create the FlowSmoke volume object from the existing cache"
+    bl_description = "(Re)create the active simulation's Volume object from its existing cache"
+
+    @classmethod
+    def poll(cls, context):
+        return active_sim(context) is not None
 
     def execute(self, context):
-        out_dir = cache_dir(context)
-        if volume.ensure_volume_object(context, out_dir) is None:
+        sim = active_sim(context)
+        out_dir = cache_dir(context, sim)
+        if volume.ensure_volume_object(context, sim, out_dir) is None:
             self.report({"ERROR"}, "No VDB files in %s" % out_dir)
             return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+class FLOW_OT_freeze(bpy.types.Operator):
+    bl_idname = "flow_smoke.freeze"
+    bl_label = "Freeze"
+    bl_description = ("Copy the active simulation's bake to a new numbered folder (Name_v001, ...) and "
+                      "make a standalone Volume object from it. Re-baking never changes frozen copies")
+    bl_options = {"REGISTER", "UNDO"}
+
+    mark_asset: bpy.props.BoolProperty(
+        name="Mark as Asset", default=False,
+        description="Also mark the frozen object as an asset, so it shows in the Asset Browser",
+    )
+    hide_live: bpy.props.BoolProperty(
+        name="Hide Live Object", default=True,
+        description="Hide the simulation's live object so the frozen copy is not rendered twice",
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return not is_running() and active_sim(context) is not None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def execute(self, context):
+        sim = active_sim(context)
+        try:
+            ob = freeze.freeze(context, sim, cache_dir(context, sim), assets_dir(context), self.mark_asset)
+        except (RuntimeError, OSError) as ex:
+            self.report({"ERROR"}, str(ex))
+            return {"CANCELLED"}
+        if self.hide_live and sim.volume_object is not None:
+            sim.volume_object.hide_set(True)
+            sim.volume_object.hide_render = True
+        self.report({"INFO"}, "Frozen as %s" % ob.name)
         return {"FINISHED"}
 
 
 class FLOW_OT_update_material(bpy.types.Operator):
     bl_idname = "flow_smoke.update_material"
     bl_label = "Rebuild Material"
-    bl_description = "Recreate the FlowSmoke material from the settings above"
+    bl_description = "Recreate the active simulation's material from the settings above"
+
+    @classmethod
+    def poll(cls, context):
+        return active_sim(context) is not None
 
     def execute(self, context):
-        mat = volume.ensure_material(context.scene.flow_smoke)
-        ob = bpy.data.objects.get(volume.VOLUME_NAME)
+        sim = active_sim(context)
+        mat = volume.ensure_material(sim)
+        ob = sim.volume_object
         if ob is not None and not ob.data.materials:
             ob.data.materials.append(mat)
+        return {"FINISHED"}
+
+
+# --------------------------------------------------------- simulation list ----
+
+def _unique_sim_name(s, base):
+    names = {sim.name for sim in s.simulations}
+    if base not in names:
+        return base
+    i = 2
+    while "%s.%03d" % (base, i) in names:
+        i += 1
+    return "%s.%03d" % (base, i)
+
+
+class FLOW_OT_sim_add(bpy.types.Operator):
+    bl_idname = "flow_smoke.sim_add"
+    bl_label = "Add Simulation"
+    bl_description = "Add a new simulation with its own emitters, settings, cache and Volume object"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        s = context.scene.flow_smoke
+        sim = s.simulations.add()
+        sim.name = _unique_sim_name(s, "Smoke")
+        s.active_index = len(s.simulations) - 1
+        return {"FINISHED"}
+
+
+class FLOW_OT_sim_duplicate(bpy.types.Operator):
+    bl_idname = "flow_smoke.sim_duplicate"
+    bl_label = "Duplicate Simulation"
+    bl_description = "Copy the active simulation's settings into a new simulation (its cache is not copied)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_sim(context) is not None
+
+    def execute(self, context):
+        s = context.scene.flow_smoke
+        src = s.active
+        dst = s.simulations.add()
+        for prop in src.bl_rna.properties:
+            key = prop.identifier
+            if key in {"rna_type", "name", "volume_object", "last_bake_id", "is_baking", "progress", "status"}:
+                continue
+            if not prop.is_readonly:
+                setattr(dst, key, getattr(src, key))
+        dst.name = _unique_sim_name(s, src.name)
+        s.active_index = len(s.simulations) - 1
+        return {"FINISHED"}
+
+
+class FLOW_OT_sim_remove(bpy.types.Operator):
+    bl_idname = "flow_smoke.sim_remove"
+    bl_label = "Remove Simulation"
+    bl_description = "Remove the active simulation from the list (its cache files and objects are kept)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return not is_running() and active_sim(context) is not None
+
+    def execute(self, context):
+        s = context.scene.flow_smoke
+        s.simulations.remove(s.active_index)
+        s.active_index = max(0, min(s.active_index, len(s.simulations) - 1))
+        return {"FINISHED"}
+
+
+class FLOW_OT_sim_new_collection(bpy.types.Operator):
+    bl_idname = "flow_smoke.sim_new_collection"
+    bl_label = "New Emitter Collection"
+    bl_description = ("Create a collection for the active simulation's emitters and move the selected "
+                      "Flow emitters into it")
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return active_sim(context) is not None
+
+    def execute(self, context):
+        sim = active_sim(context)
+        coll = bpy.data.collections.new("%s Emitters" % sim.name)
+        context.scene.collection.children.link(coll)
+        moved = 0
+        for ob in context.selected_objects:
+            if ob.flow_emitter.enabled:
+                for old in list(ob.users_collection):
+                    old.objects.unlink(ob)
+                coll.objects.link(ob)
+                moved += 1
+        sim.emitter_collection = coll
+        self.report({"INFO"}, "Created %s with %d emitter(s)" % (coll.name, moved))
         return {"FINISHED"}
 
 
 class FLOW_OT_add_emitter(bpy.types.Operator):
     bl_idname = "flow_smoke.add_emitter"
     bl_label = "Add Flow Emitter"
-    bl_description = "Add a sphere empty at the 3D cursor that emits fire"
+    bl_description = ("Add a sphere empty at the 3D cursor. It goes into the active simulation's "
+                      "Emitters collection when one is set")
     bl_options = {"REGISTER", "UNDO"}
 
     preset: bpy.props.EnumProperty(
@@ -360,11 +592,15 @@ class FLOW_OT_add_emitter(bpy.types.Operator):
     )
 
     def execute(self, context):
+        sim = active_sim(context)
         ob = bpy.data.objects.new("FlowEmitter", None)
         ob.empty_display_type = "SPHERE"
         ob.empty_display_size = 0.25
         ob.location = context.scene.cursor.location
-        context.collection.objects.link(ob)
+        if sim is not None and sim.emitter_collection is not None:
+            sim.emitter_collection.objects.link(ob)
+        else:
+            context.collection.objects.link(ob)
         for o in context.selected_objects:
             o.select_set(False)
         ob.select_set(True)
@@ -447,7 +683,12 @@ classes = (
     FLOW_OT_cancel,
     FLOW_OT_free,
     FLOW_OT_load,
+    FLOW_OT_freeze,
     FLOW_OT_update_material,
+    FLOW_OT_sim_add,
+    FLOW_OT_sim_duplicate,
+    FLOW_OT_sim_remove,
+    FLOW_OT_sim_new_collection,
     FLOW_OT_add_emitter,
     FLOW_OT_check_gpu,
     FlowPreferences,

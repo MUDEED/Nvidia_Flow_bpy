@@ -8,8 +8,8 @@ import time
 
 import bpy
 
-VOLUME_NAME = "FlowSmoke"
-MATERIAL_NAME = "FlowSmoke Material"
+SIM_COLLECTION = "Flow Simulations"
+FROZEN_COLLECTION = "Flow Frozen"
 
 # Each bake gets its own file names (flow_<bake id>_<frame>.vdb): Blender keeps
 # VDB grids cached by file path, so a re-bake written to the same names would
@@ -51,10 +51,15 @@ def _node_tree(mat):
     return mat.node_tree
 
 
-def ensure_material(settings):
-    mat = bpy.data.materials.get(MATERIAL_NAME)
+def material_name(sim):
+    return "%s Material" % sim.name
+
+
+def ensure_material(settings, name=None):
+    name = name or material_name(settings)
+    mat = bpy.data.materials.get(name)
     if mat is None:
-        mat = bpy.data.materials.new(MATERIAL_NAME)
+        mat = bpy.data.materials.new(name)
     tree = _node_tree(mat)
     nodes, links = tree.nodes, tree.links
     nodes.clear()
@@ -83,7 +88,42 @@ def ensure_material(settings):
     return mat
 
 
-def ensure_volume_object(context, cache_dir, start=None, end=None, bake_id=None):
+def _collection(context, name):
+    coll = bpy.data.collections.get(name)
+    if coll is None:
+        coll = bpy.data.collections.new(name)
+    if coll not in context.scene.collection.children_recursive:
+        context.scene.collection.children.link(coll)
+    return coll
+
+
+def _blend_path(path):
+    try:
+        return bpy.path.relpath(path) if bpy.data.filepath else path
+    except ValueError:  # different drive on Windows
+        return path
+
+
+def setup_sequence(data, first_path, start, end):
+    """Point a Volume datablock at a numbered VDB sequence of scene frames start..end."""
+    data.filepath = _blend_path(first_path)
+    data.is_sequence = True
+    data.frame_start = start
+    data.frame_duration = end - start + 1
+    # files are numbered by scene frame: file = frame - start + 1 + offset
+    data.frame_offset = start - 1
+    data.sequence_mode = "CLIP"
+
+
+def new_volume_object(context, name, collection_name):
+    data = bpy.data.volumes.new(name)
+    ob = bpy.data.objects.new(name, data)
+    _collection(context, collection_name).objects.link(ob)
+    return ob
+
+
+def ensure_volume_object(context, sim, cache_dir, start=None, end=None, bake_id=None):
+    """Create/update the live Volume object of ``sim`` from its cache folder."""
     if bake_id is None:  # newest sequence in the folder
         found = latest_bake(cache_dir)
         if found is None:
@@ -95,26 +135,12 @@ def ensure_volume_object(context, cache_dir, start=None, end=None, bake_id=None)
     if not os.path.exists(first):
         return None
 
-    settings = context.scene.flow_smoke
-    ob = bpy.data.objects.get(VOLUME_NAME)
-    if ob is None or ob.type != "VOLUME":
-        data = bpy.data.volumes.new(VOLUME_NAME)
-        ob = bpy.data.objects.new(VOLUME_NAME, data)
-        context.scene.collection.objects.link(ob)
-    data = ob.data
-
-    try:
-        path = bpy.path.relpath(first) if bpy.data.filepath else first
-    except ValueError:  # different drive on Windows
-        path = first
-    data.filepath = path
-    data.is_sequence = True
-    data.frame_start = start
-    data.frame_duration = end - start + 1
-    # files are numbered by scene frame: file = frame - start + 1 + offset
-    data.frame_offset = start - 1
-    data.sequence_mode = "CLIP"
-
-    if not data.materials:
-        data.materials.append(ensure_material(settings))
+    ob = sim.volume_object
+    if ob is None or ob.type != "VOLUME" or ob.name not in context.scene.objects:
+        ob = new_volume_object(context, sim.name, SIM_COLLECTION)
+        sim.volume_object = ob
+    setup_sequence(ob.data, first, start, end)
+    sim.last_bake_id = bake_id
+    if not ob.data.materials:
+        ob.data.materials.append(ensure_material(sim))
     return ob
