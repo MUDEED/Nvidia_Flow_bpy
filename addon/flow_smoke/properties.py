@@ -2,10 +2,12 @@
 import bpy
 from bpy.props import (
     BoolProperty,
+    CollectionProperty,
     EnumProperty,
     FloatProperty,
     FloatVectorProperty,
     IntProperty,
+    PointerProperty,
     StringProperty,
 )
 
@@ -117,9 +119,26 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
                               description="Smoother emitter edges, slightly slower")
 
 
-class FlowSceneSettings(bpy.types.PropertyGroup):
-    # cache / frames
-    cache_dir: StringProperty(name="Cache", subtype="DIR_PATH", default="//flow_cache/")
+def _emitter_collection_poll(self, collection):
+    return True
+
+
+class FlowSimulation(bpy.types.PropertyGroup):
+    """One independent Flow simulation: its own emitters, settings, cache folder
+    and Volume object. Several can be baked separately and assembled in the shot."""
+
+    name: StringProperty(name="Name", default="Simulation",
+                         description="Also names the cache sub-folder and the Volume object")
+    emitter_collection: PointerProperty(
+        name="Emitters", type=bpy.types.Collection, poll=_emitter_collection_poll,
+        description="Collection holding this simulation's emitters. Empty = every Flow emitter "
+                    "in the scene that is not in another simulation's collection",
+    )
+    volume_object: PointerProperty(name="Volume Object", type=bpy.types.Object,
+                                   description="Object that plays back this simulation's live cache")
+    last_bake_id: StringProperty(default="")
+
+    # frames
     use_scene_range: BoolProperty(name="Use Scene Frame Range", default=True)
     frame_start: IntProperty(name="Start", default=1)
     frame_end: IntProperty(name="End", default=120)
@@ -186,7 +205,27 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     status: StringProperty(default="", options={"SKIP_SAVE"})
 
 
-classes = (FlowEmitterSettings, FlowSceneSettings)
+
+class FlowSceneSettings(bpy.types.PropertyGroup):
+    simulations: CollectionProperty(type=FlowSimulation)
+    active_index: IntProperty(name="Active Simulation", default=0)
+    cache_dir: StringProperty(
+        name="Cache", subtype="DIR_PATH", default="//flow_cache/",
+        description="Root folder for live bakes; each simulation uses a sub-folder named after it",
+    )
+    assets_dir: StringProperty(
+        name="Frozen", subtype="DIR_PATH", default="//flow_assets/",
+        description="Where Freeze copies baked sequences (one folder per frozen version)",
+    )
+
+    @property
+    def active(self):
+        if 0 <= self.active_index < len(self.simulations):
+            return self.simulations[self.active_index]
+        return None
+
+
+classes = (FlowEmitterSettings, FlowSimulation, FlowSceneSettings)
 
 
 def register():
