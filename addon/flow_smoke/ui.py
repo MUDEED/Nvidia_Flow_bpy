@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import bake, properties
+from . import bake, fields, properties, scene_export
 
 
 class FlowPanel:
@@ -34,6 +34,9 @@ class FLOW_PT_main(FlowPanel, bpy.types.Panel):
             row.operator("flow_smoke.cancel", icon="CANCEL")
         else:
             row.operator("flow_smoke.bake", icon="PHYSICS")
+            frame = bake.resume_frame(context.scene, bake.cache_dir(context))
+            if frame is not None:
+                row.operator("flow_smoke.resume", text="Resume from %d" % (frame + 1), icon="PLAY")
         row = layout.row(align=True)
         row.operator("flow_smoke.load", icon="FILE_REFRESH")
         row.operator("flow_smoke.free", icon="TRASH")
@@ -59,9 +62,26 @@ class FLOW_PT_emitter(FlowPanel, bpy.types.Panel):
         layout.use_property_decorate = True
         layout.prop(em, "active")
         layout.prop(em, "preset")
-        layout.prop(em, "radius_mode")
-        if em.radius_mode == "CUSTOM":
-            layout.prop(em, "radius")
+        layout.prop(em, "source")
+        source = scene_export.emitter_source(ob)
+        if source != em.source:
+            layout.label(text="Not a mesh object: emits from a sphere", icon="ERROR")
+        if source == "SPHERE":
+            layout.prop(em, "radius_mode")
+            if em.radius_mode == "CUSTOM":
+                layout.prop(em, "radius")
+        elif source == "MESH":
+            col = layout.column(align=True)
+            col.prop(em, "surface_distance")
+            col.prop(em, "volume_distance")
+            if ob.type == "MESH":
+                layout.prop_search(em, "vertex_group", ob, "vertex_groups")
+            layout.prop(em, "normal_velocity")
+        else:
+            layout.prop_search(em, "particle_system", ob, "particle_systems")
+            if not em.particle_system or ob.particle_systems.get(em.particle_system) is None:
+                layout.label(text="Pick a particle system: nothing is emitted", icon="ERROR")
+            layout.prop(em, "particle_size")
         col = layout.column(align=True)
         col.prop(em, "temperature")
         col.prop(em, "fuel")
@@ -80,6 +100,70 @@ class FLOW_PT_emitter(FlowPanel, bpy.types.Panel):
         col.prop(em, "couple_fuel")
         col.prop(em, "couple_smoke")
         col.prop(em, "couple_burn")
+
+
+class FLOW_PT_obstacle(FlowPanel, bpy.types.Panel):
+    bl_label = "Obstacle"
+    bl_parent_id = "FLOW_PT_main"
+
+    def draw(self, context):
+        layout = self.layout
+        ob = context.object
+        layout.operator("flow_smoke.add_obstacle", icon="ADD")
+        if ob is None:
+            return
+        obs = ob.flow_obstacle
+        layout.prop(obs, "enabled", text="%s is a Flow Obstacle" % ob.name)
+        if not obs.enabled:
+            return
+        layout.use_property_split = True
+        layout.use_property_decorate = True
+        layout.prop(obs, "active")
+        layout.prop(obs, "shape")
+        if scene_export.obstacle_shape(ob) != obs.shape:
+            layout.label(text="Not a mesh object: uses its bounding box", icon="INFO")
+        elif obs.shape == "MESH":
+            layout.prop(obs, "thickness")
+        layout.prop(obs, "inherit_velocity")
+        col = layout.column(align=True)
+        if ob.flow_emitter.enabled:
+            col.label(text="Also an emitter: the obstacle clears its own smoke", icon="ERROR")
+
+
+class FLOW_PT_fields(FlowPanel, bpy.types.Panel):
+    bl_label = "Force Fields"
+    bl_parent_id = "FLOW_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(scene.flow_smoke, "force_scale")
+        found = [ob for ob in scene.objects
+                 if ob.field is not None and ob.field.type in fields.SUPPORTED]
+        if not found:
+            layout.label(text="Add one with Add > Force Field", icon="INFO")
+            layout.label(text="Supported: Wind, Force, Vortex, Turbulence, Drag")
+            return
+        col = layout.column(align=True)
+        for ob in found:
+            col.prop(ob.flow_field, "use", text="%s (%s)" % (ob.name, ob.field.type.title()))
+        ob = context.object
+        if ob is not None and ob in found:
+            box = layout.box()
+            box.label(text=ob.name, icon="FORCE_" + ob.field.type)
+            fd = ob.field
+            if fd.use_max_distance and fd.distance_max > 0.0:
+                box.label(text="Acts within its Max Distance (%.2f)" % fd.distance_max)
+            else:
+                box.prop(ob.flow_field, "extent")
+            box.prop(ob.flow_field, "resolution")
+            if fd.type == "FORCE":
+                box.label(text="Blows out (+) or sucks in (-): Strength = m/s at 1 m",
+                          icon="INFO")
+        layout.label(text="Supported: Wind, Force, Vortex, Turbulence, Drag", icon="INFO")
 
 
 class FLOW_PT_simulation(FlowPanel, bpy.types.Panel):
@@ -161,6 +245,8 @@ class FLOW_PT_material(FlowPanel, bpy.types.Panel):
 classes = (
     FLOW_PT_main,
     FLOW_PT_emitter,
+    FLOW_PT_obstacle,
+    FLOW_PT_fields,
     FLOW_PT_simulation,
     FLOW_PT_combustion,
     FLOW_PT_quality,

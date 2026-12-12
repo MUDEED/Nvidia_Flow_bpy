@@ -55,6 +55,16 @@ ob.flow_emitter.active = False; ob.flow_emitter.keyframe_insert("active", frame=
 # mesh emitter too
 bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0, 2, 0))
 cube = bpy.context.object; cube.flow_emitter.enabled = True
+# obstacles: the operator adds a cube empty when only emitters are selected...
+assert bpy.ops.flow_smoke.add_obstacle() == {"FINISHED"}
+box = bpy.context.view_layer.objects.active
+assert box.type == "EMPTY" and box.flow_obstacle.enabled and not cube.flow_obstacle.enabled
+# ...and marks selected objects: a flat plane, moving up
+bpy.ops.mesh.primitive_plane_add(size=2.0, location=(3, 0, 0))
+plane = bpy.context.object
+assert bpy.ops.flow_smoke.add_obstacle() == {"FINISHED"} and plane.flow_obstacle.enabled
+plane.keyframe_insert("location", frame=1)
+plane.location = (3, 0, 2); plane.keyframe_insert("location", frame=5)
 out = bake.cache_dir(bpy.context); os.makedirs(out, exist_ok=True)
 start, end, n = scene_export.write_scene_file(os.path.join(out, "scene.txt"), scene, out)
 print("scene:", start, end, n)
@@ -65,6 +75,15 @@ assert len(flines) == 10
 assert flines[3].split()[-1] == "0", "active keyframe should switch off emission"
 assert abs(float(flines[0].split()[1])) < 1e-6 and abs(float(flines[4].split()[1]) - 1.0) < 1e-6
 assert abs(float(flines[5].split()[4]) - 0.25) < 1e-6, "cube radius"
+olines = [[float(v) for v in l.split()[1:]] for l in txt.splitlines() if l.startswith("o ")]
+assert txt.count("\nobstacle\n") == 2 and len(olines) == 10 and all(len(o) == 26 for o in olines)
+box_frame, plane_frames = olines[0], olines[5:]
+assert box_frame[19:22] == [0.5, 0.5, 0.5], "empty obstacle half size = display size"
+p = plane_frames[2]
+assert abs(p[3] - 3.0) < 1e-6 and p[19:21] == [1.0, 1.0], "plane matrix / half size"
+assert abs(p[21] - scene.flow_smoke.voxel_size) < 1e-6, "flat plane is thickened to one voxel each side"
+assert p[22] == 0.0 and p[23] == 0.0 and p[24] > 0.0, "moving plane pushes the gas up"
+assert all(o[25] == 1 for o in olines)
 # run the job like the modal operator does
 job = bake.BakeJob(bake.flowbake_path(bpy.context), os.path.join(out, "scene.txt"), out, start, end, False, 1.0)
 job.thread.join(30)

@@ -67,6 +67,38 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
         default=True,
         options={"ANIMATABLE"},
     )
+    source: EnumProperty(
+        name="Emit From",
+        items=[
+            ("SPHERE", "Sphere", "A sphere around the object's origin"),
+            ("MESH", "Mesh", "The object's evaluated mesh (modifiers, armature, shape keys): "
+                             "its surface and optionally its volume"),
+            ("PARTICLES", "Particles", "The live particles of one of the object's particle systems"),
+        ],
+        default="SPHERE",
+    )
+    surface_distance: FloatProperty(
+        name="Surface Thickness", default=0.05, min=0.0, soft_max=1.0, unit="LENGTH",
+        description="Emit up to this far outside the mesh surface",
+    )
+    volume_distance: FloatProperty(
+        name="Volume Depth", default=0.0, min=0.0, soft_max=1.0, unit="LENGTH",
+        description="Emit up to this far inside the mesh (0 = surface only). Needs a closed mesh",
+    )
+    vertex_group: StringProperty(
+        name="Vertex Group", default="",
+        description="Scale emission by this vertex group's weights (empty = everywhere)",
+    )
+    normal_velocity: FloatProperty(
+        name="Normal Velocity", default=0.0, soft_min=-10.0, soft_max=10.0, unit="VELOCITY",
+        description="Push the gas out along the surface normals (m/s). Negative sucks inward",
+        options={"ANIMATABLE"},
+    )
+    particle_system: StringProperty(name="Particle System", default="")
+    particle_size: FloatProperty(
+        name="Size Scale", default=1.0, min=0.0, soft_max=10.0,
+        description="Multiplies each particle's size to get the radius it emits in",
+    )
     preset: EnumProperty(
         name="Type",
         items=[
@@ -101,7 +133,8 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
     )
     inherit_velocity: FloatProperty(
         name="Inherit Motion", default=1.0, min=0.0, soft_max=2.0,
-        description="How much of the object's own motion is passed to the gas",
+        description="How much of the object's own motion (or the mesh surface's, or the "
+                    "particles') is passed to the gas",
     )
     couple_velocity: FloatProperty(name="Velocity", default=2.0, min=0.0, soft_max=20.0,
                                    description="How strongly the emitter forces its velocity (per second)")
@@ -117,11 +150,74 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
                               description="Smoother emitter edges, slightly slower")
 
 
+class FlowObstacleSettings(bpy.types.PropertyGroup):
+    enabled: BoolProperty(
+        name="Flow Obstacle",
+        description="Smoke and fire flow around this object",
+        default=False,
+    )
+    shape: EnumProperty(
+        name="Shape",
+        items=[
+            ("MESH", "Mesh", "The evaluated mesh, deformation included. A closed mesh is solid; "
+                             "an open one (a plane) is a wall"),
+            ("BOX", "Bounding Box", "The object's bounding box: cheapest, and the only shape "
+                                    "for empties"),
+        ],
+        default="MESH",
+    )
+    thickness: FloatProperty(
+        name="Wall Thickness", default=0.0, min=0.0, soft_max=0.5, unit="LENGTH",
+        description="Closed mesh: how deep below the surface it is solid. Open mesh (a plane): the "
+                    "wall's total thickness. 0 = automatic: the whole inside, or four voxels",
+    )
+    active: BoolProperty(
+        name="Blocking",
+        description="Keyframe this to switch the obstacle on and off",
+        default=True,
+        options={"ANIMATABLE"},
+    )
+    inherit_velocity: FloatProperty(
+        name="Push Gas", default=1.0, min=0.0, soft_max=2.0,
+        description="How much of the object's motion pushes the gas (0 = still wall even when moving)",
+    )
+
+
+def _use_scene_range_changed(self, context):
+    # start a custom range from the shot, so a pre-roll is one number to change
+    if not self.use_scene_range and context.scene is not None:
+        self.frame_start = context.scene.frame_start
+        self.frame_end = context.scene.frame_end
+
+
+class FlowFieldSettings(bpy.types.PropertyGroup):
+    """Flow settings of a Blender force field (Physics > Force Field)."""
+    use: BoolProperty(
+        name="Affects Flow", default=True,
+        description="This force field pushes the Flow gas",
+    )
+    extent: FloatProperty(
+        name="Extent", default=2.0, min=0.01, soft_max=20.0, unit="LENGTH",
+        description="Half size of the box around the field where it acts, when the field has no "
+                    "Max Distance",
+    )
+    resolution: IntProperty(
+        name="Resolution", default=32, min=4, max=128,
+        description="Cells per side of the grid the field is sampled on every frame. Higher is "
+                    "more precise and slower to export",
+    )
+
+
 class FlowSceneSettings(bpy.types.PropertyGroup):
     # cache / frames
     cache_dir: StringProperty(name="Cache", subtype="DIR_PATH", default="//flow_cache/")
-    use_scene_range: BoolProperty(name="Use Scene Frame Range", default=True)
-    frame_start: IntProperty(name="Start", default=1)
+    use_scene_range: BoolProperty(
+        name="Use Scene Frame Range", default=True, update=_use_scene_range_changed,
+        description="Simulate the scene's frame range. Off: set your own, e.g. start earlier "
+                    "than the shot so the smoke is already going at its first frame",
+    )
+    frame_start: IntProperty(name="Start", default=1,
+                             description="First simulated frame (can be before the shot)")
     frame_end: IntProperty(name="End", default=120)
 
     # resolution
@@ -150,9 +246,15 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     buoyancy_per_smoke: FloatProperty(name="Smoke Buoyancy", default=0.0, soft_min=-5.0, soft_max=5.0)
     gravity: FloatVectorProperty(name="Gravity", subtype="ACCELERATION", size=3, default=(0.0, 0.0, -1.0),
                                  description="Flow's own gas gravity, much weaker than real gravity")
+    force_scale: FloatProperty(
+        name="Force Field Strength", default=1.0, min=0.0, soft_max=10.0,
+        description="Multiplies every force field. A field's Strength is an acceleration in m/s²",
+    )
 
     # combustion
-    combustion: BoolProperty(name="Combustion", default=True)
+    combustion: BoolProperty(name="Combustion", default=True,
+                             description="Fuel ignites and burns. Off: nothing burns, but heat "
+                                         "still rises and cools")
     ignition_temp: FloatProperty(name="Ignition Temperature", default=0.05, min=0.0)
     burn_per_temp: FloatProperty(name="Burn per Temperature", default=4.0, min=0.0)
     fuel_per_burn: FloatProperty(name="Fuel per Burn", default=0.25, min=0.0)
@@ -186,18 +288,22 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     status: StringProperty(default="", options={"SKIP_SAVE"})
 
 
-classes = (FlowEmitterSettings, FlowSceneSettings)
+classes = (FlowEmitterSettings, FlowObstacleSettings, FlowFieldSettings, FlowSceneSettings)
 
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Object.flow_emitter = bpy.props.PointerProperty(type=FlowEmitterSettings)
+    bpy.types.Object.flow_obstacle = bpy.props.PointerProperty(type=FlowObstacleSettings)
+    bpy.types.Object.flow_field = bpy.props.PointerProperty(type=FlowFieldSettings)
     bpy.types.Scene.flow_smoke = bpy.props.PointerProperty(type=FlowSceneSettings)
 
 
 def unregister():
     del bpy.types.Scene.flow_smoke
+    del bpy.types.Object.flow_field
+    del bpy.types.Object.flow_obstacle
     del bpy.types.Object.flow_emitter
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

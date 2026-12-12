@@ -72,34 +72,8 @@ $Exe = Join-Path $BuildDir "Release\flowbake.exe"
 
 # --------------------------------------------------------------- package zip
 Write-Host "== Packaging"
-$Stage = Join-Path $Repo "_build\package\flow_smoke"
-if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
-Copy-Item -Recurse (Join-Path $Repo "addon\flow_smoke") $Stage
-Get-ChildItem -Recurse -Directory -Filter "__pycache__" $Stage | Remove-Item -Recurse -Force
-$Bin = Join-Path $Stage "bin"
-New-Item -ItemType Directory -Force -Path $Bin | Out-Null
-Copy-Item $Exe $Bin
-Copy-Item (Join-Path $FlowBin "nvflow.dll") $Bin
-Copy-Item (Join-Path $FlowBin "nvflowext.dll") $Bin
-Copy-Item (Join-Path $PhysX "LICENSE.md") (Join-Path $Bin "NVIDIA_PhysX_LICENSE.md")
-Copy-Item (Join-Path $Repo "LICENSE") (Join-Path $Stage "LICENSE")
-Copy-Item (Join-Path $Repo "THIRD_PARTY_NOTICES.md") (Join-Path $Stage "THIRD_PARTY_NOTICES.md")
-
-$Version = (Select-String -Path (Join-Path $Stage "blender_manifest.toml") -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-$Dist = Join-Path $Repo "dist"
-New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-$Zip = Join-Path $Dist "flow_smoke-$Version-windows-x64.zip"
-if (Test-Path $Zip) { Remove-Item -Force $Zip }
-# manifest must sit at the root of the zip for "Install from Disk". Written
-# with .NET directly: Windows PowerShell's Compress-Archive stores entry names
-# with backslashes, which the zip format does not allow.
-Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
-$Archive = [System.IO.Compression.ZipFile]::Open($Zip, [System.IO.Compression.ZipArchiveMode]::Create)
-try {
-    foreach ($File in Get-ChildItem -Recurse -File $Stage) {
-        $Entry = $File.FullName.Substring($Stage.Length + 1).Replace("\", "/")
-        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Archive, $File.FullName, $Entry,
-            [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
-    }
-} finally { $Archive.Dispose() }
-Write-Host "== Done: $Zip"
+# scripts\make_zip.py writes dist\flow_smoke-<version>-windows-x64.zip
+$Python = Get-Command python -ErrorAction SilentlyContinue
+if (-not $Python) { $Python = Get-Command py -ErrorAction SilentlyContinue }
+if (-not $Python) { throw "Python 3 is needed to package the zip (scripts\make_zip.py)" }
+Invoke-Checked { & $Python.Source (Join-Path $Repo "scripts\make_zip.py") --exe $Exe --flow-bin $FlowBin } "make_zip.py"

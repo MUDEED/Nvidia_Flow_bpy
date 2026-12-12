@@ -5,6 +5,8 @@ to a VDB sequence while it runs."""
 import glob
 import os
 import queue
+import re
+import struct
 import subprocess
 import sys
 import threading
@@ -86,6 +88,60 @@ def _popen_kwargs(exe, dll_dir=None):
     return kw
 
 
+def state_path(out_dir):
+    return os.path.join(out_dir, scene_export.STATE_NAME)
+
+
+def saved_frame(out_dir):
+    """The frame the saved solver state in out_dir holds, or None."""
+    try:
+        with open(state_path(out_dir), "rb") as f:
+            header = f.read(12)
+    except OSError:
+        return None
+    if len(header) < 12:
+        return None
+    magic, version, frame = struct.unpack("<IIi", header)
+    if magic != 0x54535246 or version != 1:
+        return None
+    return frame
+
+
+def resume_frame(scene, out_dir):
+    """The frame a resumed bake would continue after, or None if it cannot resume."""
+    frame = saved_frame(out_dir)
+    if frame is None:
+        return None
+    start, end = scene_export.frame_range(scene)
+    return frame if start <= frame < end else None
+
+
+_FBK_RE = re.compile(r"^flow_(\d{6})\.fbk$")
+
+
+def _prepare_resume(out_dir, frame, keep_raw, density_scale):
+    """Keeps the bake up to `frame`: converts raw frames a cancelled bake left
+    unconverted and removes everything after it. Returns the bake id."""
+    latest = volume.latest_bake(out_dir)
+    bake_id = latest[0] if latest else volume.new_bake_id()
+    vdb = fbk.import_openvdb()
+    for path in glob.glob(os.path.join(out_dir, "flow_*.fbk")):
+        m = _FBK_RE.match(os.path.basename(path))
+        if not m:
+            continue
+        f = int(m.group(1))
+        dst = os.path.join(out_dir, volume.vdb_name(f, bake_id))
+        if f <= frame and not os.path.exists(dst):
+            fbk.fbk_to_vdb(vdb, path, dst, density_scale=density_scale)
+        if f > frame or not keep_raw:
+            os.remove(path)
+    for path in glob.glob(os.path.join(out_dir, "flow_*.vdb")):
+        m = volume._VDB_RE.match(os.path.basename(path))
+        if m and (m.group(1) or "") == bake_id and int(m.group(2)) > frame:
+            os.remove(path)
+    return bake_id
+
+
 # ------------------------------------------------------------------ job ----
 
 class BakeJob:
@@ -141,6 +197,8 @@ class BakeJob:
                     elif line.startswith("GPU "):
                         self.gpu = line[4:]
                         self.messages.put(("progress", 0.0, "Using GPU " + self.gpu))
+                    elif line.startswith("RESUMED "):
+                        self.messages.put(("progress", 0.0, "Resumed after frame %s" % line.split()[1]))
                     elif line.startswith("START"):
                         self.messages.put(("progress", 0.0, "GPU ready, simulating..."))
         except Exception as ex:
@@ -179,6 +237,9 @@ class FLOW_OT_bake(bpy.types.Operator):
         return not is_running()
 
     def execute(self, context):
+        return self.start(context, resume=False)
+
+    def start(self, context, resume):
         global _job
         scene = context.scene
         s = scene.flow_smoke
@@ -201,28 +262,52 @@ class FLOW_OT_bake(bpy.types.Operator):
 
         out_dir = cache_dir(context)
         os.makedirs(out_dir, exist_ok=True)
-        for pattern in ("flow_*.vdb", "flow_*.fbk", "flow_*.tmp", "flow_*.tmp.vdb"):
+        for pattern in ("flow_*.tmp", "flow_*.tmp.vdb", "flow_state.bin.tmp"):
             for path in glob.glob(os.path.join(out_dir, pattern)):
                 try:
                     os.remove(path)
                 except OSError:
                     pass
 
+        bake_id = None
+        frame = None
+        if resume:
+            frame = resume_frame(scene, out_dir)
+            if frame is None:
+                self.report({"ERROR"}, "Nothing to resume: no saved state inside the bake range")
+                return {"CANCELLED"}
+            try:
+                bake_id = _prepare_resume(out_dir, frame, s.keep_raw, s.density_scale)
+            except Exception as ex:
+                self.report({"ERROR"}, "Could not prepare the resume: %s" % ex)
+                return {"CANCELLED"}
+        else:
+            for pattern in ("flow_*.vdb", "flow_*.fbk", scene_export.STATE_NAME):
+                for path in glob.glob(os.path.join(out_dir, pattern)):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+
         scene_path = os.path.join(out_dir, "scene.txt")
         p = prefs(context)
         device = p.device_index if p else -1
-        start, end, count = scene_export.write_scene_file(scene_path, scene, out_dir, device)
+        start, end, count = scene_export.write_scene_file(
+            scene_path, scene, out_dir, device,
+            resume_state=state_path(out_dir) if resume else None, resume_frame=frame)
+        # the volume object plays the whole range, resumed or not
+        start = scene_export.frame_range(scene)[0]
 
         try:
             _job = BakeJob(exe, scene_path, out_dir, start, end, s.keep_raw, s.density_scale,
-                           dll_dir=dll_dir)
+                           dll_dir=dll_dir, bake_id=bake_id)
         except OSError as ex:
             self.report({"ERROR"}, "Could not start flowbake: %s" % ex)
             return {"CANCELLED"}
 
         s.is_baking = True
         s.progress = 0.0
-        s.status = "Starting GPU solver..."
+        s.status = ("Resuming after frame %d..." % frame) if resume else "Starting GPU solver..."
         self._started = time.time()
         self._loaded_preview = False
         wm = context.window_manager
@@ -283,6 +368,20 @@ class FLOW_OT_bake(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class FLOW_OT_resume(FLOW_OT_bake):
+    bl_idname = "flow_smoke.resume"
+    bl_label = "Resume Bake"
+    bl_description = ("Continue the bake after the last finished frame, with the current settings. "
+                      "Frames up to there are kept")
+
+    @classmethod
+    def poll(cls, context):
+        return not is_running() and resume_frame(context.scene, cache_dir(context)) is not None
+
+    def execute(self, context):
+        return self.start(context, resume=True)
+
+
 class FLOW_OT_cancel(bpy.types.Operator):
     bl_idname = "flow_smoke.cancel"
     bl_label = "Cancel Bake"
@@ -313,6 +412,8 @@ class FLOW_OT_free(bpy.types.Operator):
             for path in glob.glob(os.path.join(out_dir, pattern)):
                 os.remove(path)
                 removed += 1
+        if os.path.exists(state_path(out_dir)):
+            os.remove(state_path(out_dir))
         ob = bpy.data.objects.get(volume.VOLUME_NAME)
         if ob is not None:
             bpy.data.objects.remove(ob)
@@ -371,6 +472,32 @@ class FLOW_OT_add_emitter(bpy.types.Operator):
         context.view_layer.objects.active = ob
         ob.flow_emitter.enabled = True
         ob.flow_emitter.preset = self.preset
+        return {"FINISHED"}
+
+
+class FLOW_OT_add_obstacle(bpy.types.Operator):
+    bl_idname = "flow_smoke.add_obstacle"
+    bl_label = "Add Flow Obstacle"
+    bl_description = ("Make the selected objects Flow obstacles, or add a cube obstacle at the "
+                      "3D cursor when nothing is selected")
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        selected = [o for o in context.selected_objects if not o.flow_emitter.enabled]
+        if selected:
+            for o in selected:
+                o.flow_obstacle.enabled = True
+            return {"FINISHED"}
+        ob = bpy.data.objects.new("FlowObstacle", None)
+        ob.empty_display_type = "CUBE"
+        ob.empty_display_size = 0.5
+        ob.location = context.scene.cursor.location
+        context.collection.objects.link(ob)
+        for o in context.selected_objects:
+            o.select_set(False)
+        ob.select_set(True)
+        context.view_layer.objects.active = ob
+        ob.flow_obstacle.enabled = True
         return {"FINISHED"}
 
 
@@ -444,11 +571,13 @@ class FlowPreferences(bpy.types.AddonPreferences):
 
 classes = (
     FLOW_OT_bake,
+    FLOW_OT_resume,
     FLOW_OT_cancel,
     FLOW_OT_free,
     FLOW_OT_load,
     FLOW_OT_update_material,
     FLOW_OT_add_emitter,
+    FLOW_OT_add_obstacle,
     FLOW_OT_check_gpu,
     FlowPreferences,
 )
