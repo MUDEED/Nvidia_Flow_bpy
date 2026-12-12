@@ -178,10 +178,24 @@ def _area_volume(sample):
         volume += np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0
     if sample.mirrored:
         volume = -volume
-    # an open mesh has no meaningful volume; a nearly flat result is treated as open
-    if volume <= 1e-9 or volume < 1e-4 * area ** 1.5:
+    # the volume formula only means something for a closed mesh; a nearly flat
+    # or inside-out result is treated as open too
+    if not _is_closed(sample) or volume <= 1e-9 or volume < 1e-4 * area ** 1.5:
         volume = 0.0
     return area, volume
+
+
+def _is_closed(sample):
+    """Every edge is shared by exactly two faces."""
+    sizes, corners = sample.face_sizes, sample.corners
+    starts = np.repeat(np.concatenate(([0], np.cumsum(sizes)[:-1])), sizes)
+    nxt = np.arange(len(corners)) + 1
+    wrap = nxt == starts + np.repeat(sizes, sizes)  # last corner of each face
+    nxt[wrap] = starts[wrap]
+    a, b = corners, corners[nxt]
+    keys = np.minimum(a, b).astype(np.int64) * (int(len(sample.positions)) + 1) + np.maximum(a, b)
+    _, counts = np.unique(keys, return_counts=True)
+    return bool(len(counts)) and bool(np.all(counts == 2))
 
 
 # ------------------------------------------------------------- particles ----

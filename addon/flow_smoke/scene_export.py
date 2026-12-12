@@ -40,6 +40,13 @@ def obstacle_objects(scene):
     return [ob for ob in scene.objects if ob.flow_obstacle.enabled]
 
 
+def obstacle_shape(ob):
+    """What the obstacle actually blocks with: MESH or BOX."""
+    if ob.flow_obstacle.shape == "MESH" and ob.type in GEOMETRY_TYPES:
+        return "MESH"
+    return "BOX"
+
+
 def _obstacle_box(ob, depsgraph, voxel_size):
     """(centre, half size) of the object's bounding box in object space.
 
@@ -83,7 +90,8 @@ def frame_range(scene):
 def sample_objects(scene, emitters, obstacles, start, end, progress=None, streams=None):
     """Returns ({emitter name: [per-frame tuple]}, {obstacle name: [per-frame tuple]}).
 
-    streams maps object names to geometry streams that get one record per frame."""
+    streams maps ("emitter" | "obstacle", object name) to geometry streams that get one
+    record per frame."""
     streams = streams or {}
     samples = {ob.name: [] for ob in emitters}
     obstacle_samples = {ob.name: [] for ob in obstacles}
@@ -95,7 +103,7 @@ def sample_objects(scene, emitters, obstacles, start, end, progress=None, stream
             depsgraph = bpy.context.evaluated_depsgraph_get()
             for ob in emitters:
                 em = ob.flow_emitter
-                stream = streams.get(ob.name)
+                stream = streams.get(("emitter", ob.name))
                 if isinstance(stream, geometry.MeshStream):
                     stream.push(geometry.MeshSample(
                         ob, depsgraph, em.vertex_group, tuple(em.velocity), em.normal_velocity,
@@ -110,6 +118,10 @@ def sample_objects(scene, emitters, obstacles, start, end, progress=None, stream
                     em.temperature, em.fuel, em.smoke, em.burn, em.active,
                 ))
             for ob in obstacles:
+                stream = streams.get(("obstacle", ob.name))
+                if stream is not None:
+                    stream.push(geometry.MeshSample(
+                        ob, depsgraph, inherit=ob.flow_obstacle.inherit_velocity))
                 m = ob.matrix_world.copy()
                 center, half = _obstacle_box(ob, depsgraph, voxel_size)
                 obstacle_samples[ob.name].append((m, center, half, ob.flow_obstacle.active))
@@ -140,12 +152,18 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
     try:
         for i, ob in enumerate(emitters):
             src = emitter_source(ob)
+            key = ("emitter", ob.name)
             if src == "MESH":
-                geo_files[ob.name] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
-                streams[ob.name] = geometry.MeshStream(geo_files[ob.name], fps)
+                geo_files[key] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
+                streams[key] = geometry.MeshStream(geo_files[key], fps)
             elif src == "PARTICLES":
-                geo_files[ob.name] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
-                streams[ob.name] = geometry.PointStream(geo_files[ob.name])
+                geo_files[key] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
+                streams[key] = geometry.PointStream(geo_files[key])
+        for i, ob in enumerate(obstacles):
+            if obstacle_shape(ob) == "MESH":
+                key = ("obstacle", ob.name)
+                geo_files[key] = os.path.join(geo_dir, "geo_obstacle_%d.bin" % i)
+                streams[key] = geometry.MeshStream(geo_files[key], fps)
         samples, obstacle_samples = sample_objects(scene, emitters, obstacles, start, end, progress,
                                                    streams)
     finally:
@@ -197,10 +215,10 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
         src = emitter_source(ob)
         if src == "MESH":
             lo, hi = mesh_band(s.voxel_size, em.volume_distance, em.surface_distance)
-            lines += ["source mesh", "geometry_file %s" % geo_files[ob.name],
+            lines += ["source mesh", "geometry_file %s" % geo_files[("emitter", ob.name)],
                       "mesh_band %.9g %.9g" % (lo, hi)]
         elif src == "PARTICLES":
-            lines += ["source points", "geometry_file %s" % geo_files[ob.name]]
+            lines += ["source points", "geometry_file %s" % geo_files[("emitter", ob.name)]]
         for i, (p, r, vel, temp, fuel, smoke, burn, active) in enumerate(frames):
             # object motion -> gas velocity
             motion = _motion(frames, i, fps, lambda fr: fr[0])
@@ -212,6 +230,10 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
         frames = obstacle_samples[ob.name]
         push = ob.flow_obstacle.inherit_velocity
         lines.append("obstacle")
+        if obstacle_shape(ob) == "MESH":
+            # flowbake deepens the band through a closed mesh's inside
+            lines += ["shape mesh", "geometry_file %s" % geo_files[("obstacle", ob.name)],
+                      "mesh_band %.9g 0" % -ob.flow_obstacle.thickness]
         for i, (m, center, half, active) in enumerate(frames):
             # velocity of the box centre (rotation is not passed on)
             motion = _motion(frames, i, fps, lambda fr: fr[0] @ Vector(fr[1]))

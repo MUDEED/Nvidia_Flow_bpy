@@ -116,9 +116,13 @@ class FLOW_PT_obstacle(FlowPanel, bpy.types.Panel):
         layout.use_property_split = True
         layout.use_property_decorate = True
         layout.prop(obs, "active")
+        layout.prop(obs, "shape")
+        if scene_export.obstacle_shape(ob) != obs.shape:
+            layout.label(text="Not a mesh object: uses its bounding box", icon="INFO")
+        elif obs.shape == "MESH":
+            layout.prop(obs, "thickness")
         layout.prop(obs, "inherit_velocity")
         col = layout.column(align=True)
-        col.label(text="Uses the object's bounding box", icon="INFO")
         if ob.flow_emitter.enabled:
             col.label(text="Also an emitter: the obstacle clears its own smoke", icon="ERROR")
 

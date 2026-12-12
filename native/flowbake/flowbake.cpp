@@ -75,6 +75,10 @@ struct ObstacleFrame
 
 struct Obstacle
 {
+    bool meshShape = false;       // false: the box in each frame; true: geometryFile
+    std::string geometryFile;
+    float bandMin = 0.f;          // mesh: signed distance range that is solid, Blender units
+    float bandMax = 0.f;
     std::vector<ObstacleFrame> frames; // one per baked frame
 };
 
@@ -200,6 +204,22 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         }
         else if (!strcmp(key, "geometry_file") && cur) { cur->geometryFile = rest; }
         else if (!strcmp(key, "mesh_band") && cur) { sscanf(rest, "%f %f", &cur->bandMin, &cur->bandMax); }
+        else if (!strcmp(key, "shape") && curObstacle)
+        {
+            if (!strcmp(rest, "mesh")) curObstacle->meshShape = true;
+            else if (!strcmp(rest, "box")) curObstacle->meshShape = false;
+            else
+            {
+                *err = std::string("unknown obstacle shape '") + rest + "'";
+                fclose(f);
+                return false;
+            }
+        }
+        else if (!strcmp(key, "geometry_file") && curObstacle) { curObstacle->geometryFile = rest; }
+        else if (!strcmp(key, "mesh_band") && curObstacle)
+        {
+            sscanf(rest, "%f %f", &curObstacle->bandMin, &curObstacle->bandMax);
+        }
         else if (!strcmp(key, "f") && cur)
         {
             EmitterFrame fr;
@@ -272,6 +292,14 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         if (em.source != eSourceSphere && em.geometryFile.empty())
         {
             *err = "mesh / points emitter without a geometry_file";
+            return false;
+        }
+    }
+    for (const Obstacle& ob : scene->obstacles)
+    {
+        if (ob.meshShape && ob.geometryFile.empty())
+        {
+            *err = "mesh obstacle without a geometry_file";
             return false;
         }
     }
@@ -532,6 +560,67 @@ static void fillMeshEmitter(NvFlowEmitterMeshParams* mp, const Emitter& em, cons
     }
 }
 
+// A mesh obstacle: like the box ones, it replaces the gas inside it with
+// nothing moving at the surface's own velocity, once before the pressure
+// solve (so the solve steers the gas around it) and once after. A closed
+// mesh is solid down through its inside; an open one (a plane) is a wall
+// centred on its surface. Either way at least two velocity cells thick.
+static void fillMeshObstacle(NvFlowEmitterMeshParams* mp, const Obstacle& ob, const ObstacleFrame& fr,
+    const MeshFrame& m, float s, float cellSize, bool postPressure, NvFlowUint64 luid, NvFlowUint64 version)
+{
+    *mp = NvFlowEmitterMeshParams_default;
+    mp->luid = luid;
+    mp->enabled = fr.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    mp->layer = 0;
+    mp->numSubSteps = 1u;
+    mp->velocityIsWorldSpace = NV_FLOW_TRUE;
+    const float cell = cellSize * s;
+    const float thickness = -ob.bandMin * s;  // 0 = automatic
+    float lo, hi;
+    if (m.innerDepth <= 0.f)  // open mesh
+    {
+        hi = 0.5f * fmaxf(thickness, 4.f * cell);
+        lo = -hi;
+    }
+    else
+    {
+        hi = ob.bandMax * s;
+        lo = thickness > 0.f ? -thickness : -fminf(m.innerDepth, 32.f * cell);
+        lo = fminf(lo, hi - 4.f * cell);
+    }
+    mp->minDistance = lo;
+    mp->maxDistance = hi;
+    mp->allocateMask = NV_FLOW_FALSE;  // only act where gas already is
+    mp->orientationLeftHanded = m.mirrored ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    mp->applyPostPressure = postPressure ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    mp->velocity = NvFlowFloat3{0.f, 0.f, 0.f};
+    mp->divergence = 0.f;
+    mp->temperature = 0.f;
+    mp->fuel = 0.f;
+    mp->burn = 0.f;
+    mp->smoke = 0.f;
+    const float hard = 1.0e5f;  // replaces the value outright each step
+    mp->coupleRateVelocity = hard;
+    mp->coupleRateDivergence = 0.f;
+    mp->coupleRateTemperature = hard;
+    mp->coupleRateFuel = hard;
+    mp->coupleRateBurn = hard;
+    mp->coupleRateSmoke = hard;
+    // Flow only reads the arrays, the const_casts do not write through
+    mp->meshPositions = const_cast<NvFlowFloat3*>(m.positions.data());
+    mp->meshPositionCount = m.positions.size();
+    mp->meshPositionVersion = version;
+    mp->meshFaceVertexIndices = const_cast<int*>(m.corners.data());
+    mp->meshFaceVertexIndexCount = m.corners.size();
+    mp->meshFaceVertexIndexVersion = version;
+    mp->meshFaceVertexCounts = const_cast<int*>(m.faceSizes.data());
+    mp->meshFaceVertexCountCount = m.faceSizes.size();
+    mp->meshFaceVertexCountVersion = version;
+    mp->meshVelocities = const_cast<NvFlowFloat3*>(m.velocities.data());
+    mp->meshVelocityCount = m.velocities.size();
+    mp->meshVelocityVersion = version;
+}
+
 static void fillPointEmitter(NvFlowEmitterPointParams* pp, const Emitter& em, const EmitterFrame& fr,
     PointFrame* pts, NvFlowUint64 luid, NvFlowUint64 version)
 {
@@ -583,6 +672,27 @@ static int bake(const Scene& scene)
             return 1;
         }
         (em.source == eSourceMesh ? meshEmitterCount : pointEmitterCount)++;
+    }
+    struct ObstacleRuntime
+    {
+        GeometryReader reader;
+        MeshFrame mesh;
+    };
+    std::vector<ObstacleRuntime> obstacleRt(scene.obstacles.size());
+    size_t meshObstacleCount = 0u;
+    for (size_t o = 0u; o < scene.obstacles.size(); o++)
+    {
+        if (!scene.obstacles[o].meshShape)
+        {
+            continue;
+        }
+        std::string geoErr;
+        if (!obstacleRt[o].reader.open(scene.obstacles[o].geometryFile, &geoErr))
+        {
+            printf("ERROR %s\n", geoErr.c_str());
+            return 1;
+        }
+        meshObstacleCount++;
     }
 
     std::vector<VulkanGpu> gpus;
@@ -666,7 +776,8 @@ static int bake(const Scene& scene)
     std::vector<NvFlowEmitterBoxParams> boxes(scene.obstacles.size() * 2u, NvFlowEmitterBoxParams_default);
     std::vector<NvFlowEmitterBoxParams*> boxPtrs(boxes.size());
 
-    std::vector<NvFlowEmitterMeshParams> meshes(2u * meshEmitterCount, NvFlowEmitterMeshParams_default);
+    std::vector<NvFlowEmitterMeshParams> meshes(2u * (meshEmitterCount + meshObstacleCount),
+        NvFlowEmitterMeshParams_default);
     std::vector<NvFlowEmitterMeshParams*> meshPtrs(meshes.size());
     std::vector<NvFlowEmitterPointParams> points(pointEmitterCount, NvFlowEmitterPointParams_default);
     std::vector<NvFlowEmitterPointParams*> pointPtrs(points.size());
@@ -760,13 +871,6 @@ static int bake(const Scene& scene)
             activeEmitters++;
         }
 
-        if (geoFailed)
-        {
-            printf("ERROR %s\n", geoErr.c_str());
-            result = 5;
-            break;
-        }
-
         uint64_t activeBoxes = 0u;
         for (size_t o = 0u; o < scene.obstacles.size(); o++)
         {
@@ -776,6 +880,27 @@ static int bake(const Scene& scene)
                 continue;
             }
             const ObstacleFrame& fr = ob.frames[(size_t)frameIdx < ob.frames.size() ? (size_t)frameIdx : ob.frames.size() - 1u];
+            if (ob.meshShape)
+            {
+                ObstacleRuntime& rt = obstacleRt[o];
+                if (!rt.reader.readMesh(&rt.mesh, s, &geoErr))
+                {
+                    geoFailed = true;
+                    break;
+                }
+                if (rt.mesh.positions.empty() || rt.mesh.faceSizes.empty())
+                {
+                    continue;
+                }
+                for (int pass = 0; pass < 2; pass++)
+                {
+                    fillMeshObstacle(&meshes[activeMeshes], ob, fr, rt.mesh, s, scene.cellSize, pass == 1,
+                        400000u + 2u * o + (NvFlowUint64)pass, version);
+                    meshPtrs[activeMeshes] = &meshes[activeMeshes];
+                    activeMeshes++;
+                }
+                continue;
+            }
             for (int pass = 0; pass < 2; pass++)
             {
                 NvFlowEmitterBoxParams& bp = boxes[activeBoxes];
@@ -812,6 +937,13 @@ static int bake(const Scene& scene)
                 boxPtrs[activeBoxes] = &bp;
                 activeBoxes++;
             }
+        }
+
+        if (geoFailed)
+        {
+            printf("ERROR %s\n", geoErr.c_str());
+            result = 5;
+            break;
         }
 
         NvFlowGridSimulateLayerParams* pSim = &simParams;

@@ -228,6 +228,103 @@ def case_particles():
     assert pts[:, 2].max() > 1.0, "smoke should follow the particles up"
 
 
+def rising_smoke(radius=0.25, z=0.0):
+    ob = bpy.data.objects.new("e", None)
+    bpy.context.collection.objects.link(ob)
+    ob.location.z = z
+    smoke_emitter(ob, radius_mode="CUSTOM", radius=radius, velocity=(0.0, 0.0, 3.0),
+                  couple_velocity=20.0, couple_smoke=20.0)
+    return ob
+
+
+def case_rising_control():
+    """Control for the obstacle cases: the same smoke with nothing in the way."""
+    reset(frames=40)
+    rising_smoke()
+    frames = bake("rising_control")
+    for f in (12, 20, 40):
+        describe("frame %d" % f, frames[f])
+    assert frames[40][:, 2].max() > 1.5
+
+
+def case_obstacle_mesh_sphere():
+    """A wide rising jet flows around a small sphere obstacle, none gets inside it."""
+    reset(frames=40)
+    rising_smoke(radius=0.4)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.2, location=(0.0, 0.0, 0.8))
+    obstacle = bpy.context.object
+    obstacle.flow_obstacle.enabled = True
+    assert scene_export.obstacle_shape(obstacle) == "MESH"
+    pts = bake("obstacle_sphere")[40]
+    describe("frame 40", pts)
+    d = np.linalg.norm(pts - (0.0, 0.0, 0.8), axis=1)
+    inside, above = (d < 0.15).sum(), (pts[:, 2] > 1.1).sum()
+    print("    inside", inside, "above the sphere", above)
+    assert inside < 0.005 * len(pts), inside
+    assert above > 100, "smoke should pass around the sphere"
+
+
+def case_obstacle_box():
+    """The bounding-box shape still works: an empty's cube stays clear of smoke."""
+    reset(frames=40)
+    rising_smoke(radius=0.4)
+    box = bpy.data.objects.new("box", None)
+    bpy.context.collection.objects.link(box)
+    box.empty_display_type = "CUBE"
+    box.empty_display_size = 0.2
+    box.location.z = 0.8
+    box.flow_obstacle.enabled = True
+    assert scene_export.obstacle_shape(box) == "BOX"
+    pts = bake("obstacle_box")[40]
+    describe("frame 40", pts)
+    inside = np.all(np.abs(pts - (0.0, 0.0, 0.8)) < 0.15, axis=1).sum()
+    print("    inside", inside)
+    assert inside == 0 and (pts[:, 2] > 1.1).sum() > 100
+
+
+def case_obstacle_open_plane():
+    """An open plane is a wall: rising smoke stays below it."""
+    reset(frames=20)
+    rising_smoke()
+    bpy.ops.mesh.primitive_plane_add(size=3.0, location=(0.0, 0.0, 0.7))
+    bpy.context.object.flow_obstacle.enabled = True
+    pts = bake("obstacle_plane")[20]
+    describe("frame 20", pts)
+    assert len(pts) > 100
+    assert pts[:, 2].max() > 0.5, "smoke should rise up to the plane"
+    assert (pts[:, 2] > 0.75).sum() < 0.005 * len(pts), "smoke leaked through the plane"
+
+
+def case_obstacle_mesh_moving():
+    """A moving mesh obstacle pushes the gas in front of it; with Push Gas 0 it does not."""
+    ahead = moving_cube_push(1.0)
+    still = moving_cube_push(0.0)
+    assert ahead > 0.5 and abs(still) < 0.25 * ahead, (ahead, still)
+
+
+def moving_cube_push(push):
+    reset(frames=10)
+    cloud = bpy.data.objects.new("cloud", None)
+    bpy.context.collection.objects.link(cloud)
+    smoke_emitter(cloud, radius_mode="CUSTOM", radius=1.0)
+    bpy.ops.mesh.primitive_cube_add(size=0.3, location=(-0.6, 0.0, 0.0))
+    cube = bpy.context.object
+    cube.flow_obstacle.enabled = True
+    cube.flow_obstacle.inherit_velocity = push
+    cube.keyframe_insert("location", frame=1)
+    cube.location.x = 0.6
+    cube.keyframe_insert("location", frame=10)
+    for fc in cube.animation_data.action.fcurves:
+        for kp in fc.keyframe_points:
+            kp.interpolation = "LINEAR"
+    speed = 1.2 / (9 / bpy.context.scene.render.fps)
+    _, vel = bake("obstacle_moving_%g" % push, velocity_frame=6)
+    x = -0.6 + 1.2 * 5 / 9
+    ahead = vel((x + 0.25, 0.0, 0.0))
+    print("    push %g, cube speed %.2f, gas just ahead %s" % (push, speed, np.round(ahead, 2)))
+    return ahead[0]
+
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith("case_")]
 failed = []
 for name, fn in CASES:

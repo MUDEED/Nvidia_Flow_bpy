@@ -61,9 +61,14 @@ needs installing.
      *Emission Strength* (try 20 to 50).
 2. Optional: select objects the gas should flow around and click
    **Add Flow Obstacle**, or click it with nothing selected to add a cube
-   obstacle. An obstacle is the object's bounding box. It follows the
-   object's animated position, rotation and scale, and pushes the gas when it
-   moves. A flat plane works as a thin wall.
+   obstacle. An obstacle's **Shape** is either:
+   * **Mesh** (default): the evaluated mesh, following animation and
+     deformation (armatures, shape keys, modifiers). A closed mesh is solid
+     all the way in. An open one, such as a plane, is a wall four voxels
+     thick centred on its surface (or *Wall Thickness*).
+   * **Bounding Box**: cheaper, and what empties always use.
+
+   Either way the obstacle pushes the gas as it moves (*Push Gas*).
 3. Choose a cache folder and a **Voxel Size**. Start around 0.02 m, then go
    smaller for more detail.
 4. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
@@ -128,12 +133,11 @@ the Linux tests.
 
 **Tested on a GPU (`tests/run_gpu.py`, run by hand):** sphere, mesh surface,
 vertex group, deforming mesh, mesh velocity, normal velocity and particle
-emitters. Each case bakes a small scene and checks where the smoke ends up
+emitters; closed-mesh, open-plane, bounding-box and moving obstacles. Each case bakes a small scene and checks where the smoke ends up
 or how fast the gas moves. How the default physics values *feel* is not
 tested. If something looks wrong, send `flowbake.log` from the cache folder.
 
-**Not done yet:** mesh-shaped obstacles (obstacles are bounding boxes), a
-live viewport preview, and Linux packaging.
+**Not done yet:** a live viewport preview and Linux packaging.
 
 ## License
 

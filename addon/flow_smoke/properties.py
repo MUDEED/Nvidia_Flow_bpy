@@ -153,8 +153,23 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
 class FlowObstacleSettings(bpy.types.PropertyGroup):
     enabled: BoolProperty(
         name="Flow Obstacle",
-        description="Smoke and fire flow around this object (its bounding box)",
+        description="Smoke and fire flow around this object",
         default=False,
+    )
+    shape: EnumProperty(
+        name="Shape",
+        items=[
+            ("MESH", "Mesh", "The evaluated mesh, deformation included. A closed mesh is solid; "
+                             "an open one (a plane) is a wall"),
+            ("BOX", "Bounding Box", "The object's bounding box: cheapest, and the only shape "
+                                    "for empties"),
+        ],
+        default="MESH",
+    )
+    thickness: FloatProperty(
+        name="Wall Thickness", default=0.0, min=0.0, soft_max=0.5, unit="LENGTH",
+        description="Closed mesh: how deep below the surface it is solid. Open mesh (a plane): the "
+                    "wall's total thickness. 0 = automatic: the whole inside, or four voxels",
     )
     active: BoolProperty(
         name="Blocking",
