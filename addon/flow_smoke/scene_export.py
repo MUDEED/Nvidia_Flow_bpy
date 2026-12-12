@@ -8,7 +8,7 @@ import os
 import bpy
 from mathutils import Vector
 
-from . import geometry
+from . import fields, geometry
 
 # object types that evaluate to a mesh
 GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
@@ -87,11 +87,12 @@ def frame_range(scene):
     return s.frame_start, max(s.frame_start, s.frame_end)
 
 
-def sample_objects(scene, emitters, obstacles, start, end, progress=None, streams=None):
+def sample_objects(scene, emitters, obstacles, start, end, progress=None, streams=None,
+                   field_obs=()):
     """Returns ({emitter name: [per-frame tuple]}, {obstacle name: [per-frame tuple]}).
 
-    streams maps ("emitter" | "obstacle", object name) to geometry streams that get one
-    record per frame."""
+    streams maps ("emitter" | "obstacle" | "field", object name) to geometry streams that get
+    one record per frame."""
     streams = streams or {}
     samples = {ob.name: [] for ob in emitters}
     obstacle_samples = {ob.name: [] for ob in obstacles}
@@ -125,6 +126,12 @@ def sample_objects(scene, emitters, obstacles, start, end, progress=None, stream
                 m = ob.matrix_world.copy()
                 center, half = _obstacle_box(ob, depsgraph, voxel_size)
                 obstacle_samples[ob.name].append((m, center, half, ob.flow_obstacle.active))
+            for ob in field_obs:
+                fs = scene.flow_smoke
+                res, matrix, half, vel, rates, div = fields.sample(
+                    ob, fs.force_scale, fs.unit_scale, fs.voxel_size, fs.steps_per_second)
+                enabled = bool(rates.any()) or (div is not None and bool(div.any()))
+                streams[("field", ob.name)].push(res, enabled, matrix, (half,) * 3, vel, rates, div)
             if progress:
                 progress(i, end - start + 1)
     finally:
@@ -147,6 +154,7 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
     fps = scene.render.fps / scene.render.fps_base
     emitters = emitter_objects(scene)
     obstacles = obstacle_objects(scene)
+    field_obs = fields.field_objects(scene)
     geo_dir = os.path.dirname(os.path.abspath(path))
     streams, geo_files = {}, {}
     try:
@@ -164,8 +172,12 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
                 key = ("obstacle", ob.name)
                 geo_files[key] = os.path.join(geo_dir, "geo_obstacle_%d.bin" % i)
                 streams[key] = geometry.MeshStream(geo_files[key], fps)
+        for i, ob in enumerate(field_obs):
+            key = ("field", ob.name)
+            geo_files[key] = os.path.join(geo_dir, "geo_field_%d.bin" % i)
+            streams[key] = geometry.GridStream(geo_files[key])
         samples, obstacle_samples = sample_objects(scene, emitters, obstacles, start, end, progress,
-                                                   streams)
+                                                   streams, field_obs)
     finally:
         for stream in streams.values():
             stream.close()
@@ -241,6 +253,8 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
             values += list(center) + list(half) + [push * motion[k] for k in range(3)]
             lines.append("o " + " ".join("%.9g" % x for x in values) + " %d" % int(active))
         lines.append("end_obstacle")
+    for ob in field_obs:
+        lines += ["field", "geometry_file %s" % geo_files[("field", ob.name)], "end_field"]
 
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")

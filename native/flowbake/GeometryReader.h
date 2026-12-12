@@ -40,6 +40,8 @@ struct GridFrame
     float halfSize[3] = {};                // Blender units
     std::vector<NvFlowFloat3> velocities;  // Flow units / s, x fastest
     std::vector<float> rates;
+    std::vector<float> divergences;        // empty, or per cell (Flow's per-cell units)
+    std::vector<float> divergenceRates;    // built on read: hard where a divergence is set
 };
 
 class GeometryReader
@@ -147,7 +149,8 @@ public:
             return false;
         }
         out->resolution = head[0];
-        out->enabled = head[1] != 0u;
+        out->enabled = (head[1] & 1u) != 0u;
+        const bool hasDivergence = (head[1] & 2u) != 0u;
         if (out->resolution == 0u || out->resolution > 512u)
         {
             *err = m_path + ": bad grid resolution";
@@ -156,12 +159,22 @@ public:
         const size_t cells = (size_t)out->resolution * out->resolution * out->resolution;
         out->velocities.resize(cells);
         out->rates.resize(cells);
+        out->divergences.resize(hasDivergence ? cells : 0u);
         if (!readRaw(out->matrix, sizeof(out->matrix), err) ||
             !readRaw(out->halfSize, sizeof(out->halfSize), err) ||
             !readRaw(out->velocities.data(), cells * sizeof(NvFlowFloat3), err) ||
-            !readRaw(out->rates.data(), cells * sizeof(float), err))
+            !readRaw(out->rates.data(), cells * sizeof(float), err) ||
+            !readRaw(out->divergences.data(), out->divergences.size() * sizeof(float), err))
         {
             return false;
+        }
+        // Advection resets the divergence channel every step, so it is
+        // replaced outright where set. The arrays are half floats on the GPU:
+        // 1e4 is in range and still far past a full replacement per step.
+        out->divergenceRates.resize(out->divergences.size());
+        for (size_t i = 0u; i < out->divergences.size(); i++)
+        {
+            out->divergenceRates[i] = out->divergences[i] != 0.f ? 1.0e4f : 0.f;
         }
         scaleVectors(&out->velocities, scale);
         return true;

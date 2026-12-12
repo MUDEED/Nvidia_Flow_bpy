@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import bake, properties, scene_export
+from . import bake, fields, properties, scene_export
 
 
 class FlowPanel:
@@ -127,6 +127,42 @@ class FLOW_PT_obstacle(FlowPanel, bpy.types.Panel):
             col.label(text="Also an emitter: the obstacle clears its own smoke", icon="ERROR")
 
 
+class FLOW_PT_fields(FlowPanel, bpy.types.Panel):
+    bl_label = "Force Fields"
+    bl_parent_id = "FLOW_PT_main"
+    bl_options = {"DEFAULT_CLOSED"}
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.prop(scene.flow_smoke, "force_scale")
+        found = [ob for ob in scene.objects
+                 if ob.field is not None and ob.field.type in fields.SUPPORTED]
+        if not found:
+            layout.label(text="Add one with Add > Force Field", icon="INFO")
+            layout.label(text="Supported: Wind, Force, Vortex, Turbulence, Drag")
+            return
+        col = layout.column(align=True)
+        for ob in found:
+            col.prop(ob.flow_field, "use", text="%s (%s)" % (ob.name, ob.field.type.title()))
+        ob = context.object
+        if ob is not None and ob in found:
+            box = layout.box()
+            box.label(text=ob.name, icon="FORCE_" + ob.field.type)
+            fd = ob.field
+            if fd.use_max_distance and fd.distance_max > 0.0:
+                box.label(text="Acts within its Max Distance (%.2f)" % fd.distance_max)
+            else:
+                box.prop(ob.flow_field, "extent")
+            box.prop(ob.flow_field, "resolution")
+            if fd.type == "FORCE":
+                box.label(text="Blows out (+) or sucks in (-): Strength = m/s at 1 m",
+                          icon="INFO")
+        layout.label(text="Supported: Wind, Force, Vortex, Turbulence, Drag", icon="INFO")
+
+
 class FLOW_PT_simulation(FlowPanel, bpy.types.Panel):
     bl_label = "Simulation"
     bl_parent_id = "FLOW_PT_main"
@@ -207,6 +243,7 @@ classes = (
     FLOW_PT_main,
     FLOW_PT_emitter,
     FLOW_PT_obstacle,
+    FLOW_PT_fields,
     FLOW_PT_simulation,
     FLOW_PT_combustion,
     FLOW_PT_quality,

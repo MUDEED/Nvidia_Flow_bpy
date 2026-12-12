@@ -82,6 +82,13 @@ struct Obstacle
     std::vector<ObstacleFrame> frames; // one per baked frame
 };
 
+// A Blender force field, sampled by the add-on on a grid every frame
+// (velocity targets and coupling rates, see addon/flow_smoke/fields.py).
+struct Field
+{
+    std::string geometryFile;
+};
+
 struct Scene
 {
     std::string outDir = ".";
@@ -115,6 +122,7 @@ struct Scene
 
     std::vector<Emitter> emitters;
     std::vector<Obstacle> obstacles;
+    std::vector<Field> fields;
 };
 
 static bool parseScene(const char* path, Scene* scene, std::string* err)
@@ -129,6 +137,7 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
     int lineNo = 0;
     Emitter* cur = nullptr;
     Obstacle* curObstacle = nullptr;
+    Field* curField = nullptr;
     while (fgets(line, sizeof(line), f))
     {
         lineNo++;
@@ -181,6 +190,7 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         else if (!strcmp(key, "emitter"))
         {
             curObstacle = nullptr;
+            curField = nullptr;
             scene->emitters.emplace_back();
             cur = &scene->emitters.back();
         }
@@ -241,6 +251,7 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         else if (!strcmp(key, "obstacle"))
         {
             cur = nullptr;
+            curField = nullptr;
             scene->obstacles.emplace_back();
             curObstacle = &scene->obstacles.back();
         }
@@ -267,6 +278,15 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
             curObstacle->frames.push_back(fr);
         }
         else if (!strcmp(key, "end_obstacle")) { curObstacle = nullptr; }
+        else if (!strcmp(key, "field"))
+        {
+            cur = nullptr;
+            curObstacle = nullptr;
+            scene->fields.emplace_back();
+            curField = &scene->fields.back();
+        }
+        else if (!strcmp(key, "geometry_file") && curField) { curField->geometryFile = rest; }
+        else if (!strcmp(key, "end_field")) { curField = nullptr; }
         else
         {
             fprintf(stderr, "WARN unknown scene key '%s' on line %d\n", key, lineNo);
@@ -300,6 +320,14 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         if (ob.meshShape && ob.geometryFile.empty())
         {
             *err = "mesh obstacle without a geometry_file";
+            return false;
+        }
+    }
+    for (const Field& fd : scene->fields)
+    {
+        if (fd.geometryFile.empty())
+        {
+            *err = "field without a geometry_file";
             return false;
         }
     }
@@ -621,6 +649,69 @@ static void fillMeshObstacle(NvFlowEmitterMeshParams* mp, const Obstacle& ob, co
     mp->meshVelocityVersion = version;
 }
 
+// Flow multiplies row vectors (p * M, translation in the last row): the
+// transpose of Blender's row-major column-vector matrix, scaled to Flow units.
+static NvFlowFloat4x4 flowMatrix(const float* m, float s)
+{
+    return NvFlowFloat4x4{
+        m[0] * s, m[4] * s, m[8] * s, 0.f,
+        m[1] * s, m[5] * s, m[9] * s, 0.f,
+        m[2] * s, m[6] * s, m[10] * s, 0.f,
+        m[3] * s, m[7] * s, m[11] * s, 1.f};
+}
+
+// A force field: a texture emitter over the field's box that only touches
+// velocity (and, for a source/sink, divergence), with a target and a coupling
+// rate per cell. Where it does not reach, the rate is 0. It never allocates
+// blocks of its own.
+static void fillFieldTexture(NvFlowEmitterTextureParams* tp, GridFrame* g, float s, NvFlowUint64 luid,
+    NvFlowUint64 version)
+{
+    *tp = NvFlowEmitterTextureParams_default;
+    tp->luid = luid;
+    tp->enabled = g->enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    tp->layer = 0;
+    tp->localToWorld = flowMatrix(g->matrix, s);
+    tp->localToWorldVelocity = tp->localToWorld;
+    tp->velocityIsWorldSpace = NV_FLOW_TRUE;
+    tp->position = NvFlowFloat3{0.f, 0.f, 0.f};
+    tp->halfSize = NvFlowFloat3{g->halfSize[0], g->halfSize[1], g->halfSize[2]};
+    tp->allocationScale = 0.f;
+    tp->velocity = NvFlowFloat3{0.f, 0.f, 0.f};
+    tp->divergence = 0.f;
+    tp->temperature = 0.f;
+    tp->fuel = 0.f;
+    tp->burn = 0.f;
+    tp->smoke = 0.f;
+    tp->coupleRateVelocity = 0.f;  // per cell below
+    tp->coupleRateDivergence = 0.f;
+    tp->coupleRateTemperature = 0.f;
+    tp->coupleRateFuel = 0.f;
+    tp->coupleRateBurn = 0.f;
+    tp->coupleRateSmoke = 0.f;
+    tp->textureWidth = g->resolution;
+    tp->textureHeight = g->resolution;
+    tp->textureDepth = g->resolution;
+    tp->textureFirstElement = 0u;
+    tp->textureIsColumnMajor = NV_FLOW_FALSE;
+    tp->textureVelocities = g->velocities.data();
+    tp->textureVelocityCount = g->velocities.size();
+    tp->textureVelocityVersion = version;
+    tp->textureCoupleRateVelocities = g->rates.data();
+    tp->textureCoupleRateVelocityCount = g->rates.size();
+    tp->textureCoupleRateVelocityVersion = version;
+    if (!g->divergences.empty())
+    {
+        tp->textureDivergences = g->divergences.data();
+        tp->textureDivergenceCount = g->divergences.size();
+        tp->textureDivergenceVersion = version;
+        tp->textureCoupleRateDivergences = g->divergenceRates.data();
+        tp->textureCoupleRateDivergenceCount = g->divergenceRates.size();
+        tp->textureCoupleRateDivergenceVersion = version;
+    }
+    tp->applyPostPressure = NV_FLOW_FALSE;
+}
+
 static void fillPointEmitter(NvFlowEmitterPointParams* pp, const Emitter& em, const EmitterFrame& fr,
     PointFrame* pts, NvFlowUint64 luid, NvFlowUint64 version)
 {
@@ -694,6 +785,21 @@ static int bake(const Scene& scene)
         }
         meshObstacleCount++;
     }
+    struct FieldRuntime
+    {
+        GeometryReader reader;
+        GridFrame grid;
+    };
+    std::vector<FieldRuntime> fieldRt(scene.fields.size());
+    for (size_t i = 0u; i < scene.fields.size(); i++)
+    {
+        std::string geoErr;
+        if (!fieldRt[i].reader.open(scene.fields[i].geometryFile, &geoErr))
+        {
+            printf("ERROR %s\n", geoErr.c_str());
+            return 1;
+        }
+    }
 
     std::vector<VulkanGpu> gpus;
     std::string vkErr;
@@ -733,8 +839,12 @@ static int bake(const Scene& scene)
     simParams.enableHighPrecisionDensity = scene.highPrecision ? NV_FLOW_TRUE : NV_FLOW_FALSE;
     simParams.enableHighPrecisionVelocity = scene.highPrecision ? NV_FLOW_TRUE : NV_FLOW_FALSE;
 
-    simParams.advection.combustionEnabled = scene.combustion ? NV_FLOW_TRUE : NV_FLOW_FALSE;
-    simParams.advection.ignitionTemp = scene.ignitionTemp;
+    // Flow's combustion switch also gates heat buoyancy, cooling and the reset
+    // of the divergence channel (emitters' expansion would otherwise pile up).
+    // So it stays on, and "no combustion" means nothing reaches ignition:
+    // temperatures are clamped to [-1, 1].
+    simParams.advection.combustionEnabled = NV_FLOW_TRUE;
+    simParams.advection.ignitionTemp = scene.combustion ? scene.ignitionTemp : 2.f;
     simParams.advection.burnPerTemp = scene.burnPerTemp;
     simParams.advection.fuelPerBurn = scene.fuelPerBurn;
     simParams.advection.tempPerBurn = scene.tempPerBurn;
@@ -781,13 +891,16 @@ static int bake(const Scene& scene)
     std::vector<NvFlowEmitterMeshParams*> meshPtrs(meshes.size());
     std::vector<NvFlowEmitterPointParams> points(pointEmitterCount, NvFlowEmitterPointParams_default);
     std::vector<NvFlowEmitterPointParams*> pointPtrs(points.size());
+    std::vector<NvFlowEmitterTextureParams> textures(scene.fields.size(), NvFlowEmitterTextureParams_default);
+    std::vector<NvFlowEmitterTextureParams*> texturePtrs(textures.size());
     std::string geoErr;
 
     NvFlowGridParams* paramSrc = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.paramSrcNamed);
     NvFlowGridParams* gridParams = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.gridParamsNamed);
 
-    printf("START frames=%d emitters=%zu (mesh %zu, particles %zu) obstacles=%zu cell=%g\n", frameCount,
-        scene.emitters.size(), meshEmitterCount, pointEmitterCount, scene.obstacles.size(), scene.cellSize);
+    printf("START frames=%d emitters=%zu (mesh %zu, particles %zu) obstacles=%zu fields=%zu cell=%g\n",
+        frameCount, scene.emitters.size(), meshEmitterCount, pointEmitterCount, scene.obstacles.size(),
+        scene.fields.size(), scene.cellSize);
     fflush(stdout);
 
     int result = 0;
@@ -908,14 +1021,7 @@ static int bake(const Scene& scene)
                 bp.luid = 100000u + 2u * o + (NvFlowUint64)pass;
                 bp.enabled = fr.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
                 bp.layer = 0;
-                // Flow multiplies row vectors (p * M, translation in the last
-                // row): the transpose of Blender's matrix, scaled to Flow units.
-                const float* m = fr.matrix;
-                bp.localToWorld = NvFlowFloat4x4{
-                    m[0] * s, m[4] * s, m[8] * s, 0.f,
-                    m[1] * s, m[5] * s, m[9] * s, 0.f,
-                    m[2] * s, m[6] * s, m[10] * s, 0.f,
-                    m[3] * s, m[7] * s, m[11] * s, 1.f};
+                bp.localToWorld = flowMatrix(fr.matrix, s);
                 bp.position = NvFlowFloat3{fr.center[0], fr.center[1], fr.center[2]};
                 bp.halfSize = NvFlowFloat3{fr.halfSize[0], fr.halfSize[1], fr.halfSize[2]};
                 bp.allocationScale = 0.f;  // only act where gas already is
@@ -939,6 +1045,23 @@ static int bake(const Scene& scene)
             }
         }
 
+        uint64_t activeTextures = 0u;
+        for (size_t i = 0u; i < scene.fields.size() && !geoFailed; i++)
+        {
+            FieldRuntime& rt = fieldRt[i];
+            if (!rt.reader.readGrid(&rt.grid, s, &geoErr))
+            {
+                geoFailed = true;
+                break;
+            }
+            if (rt.grid.enabled)
+            {
+                fillFieldTexture(&textures[activeTextures], &rt.grid, s, 500000u + i, version);
+                texturePtrs[activeTextures] = &textures[activeTextures];
+                activeTextures++;
+            }
+        }
+
         if (geoFailed)
         {
             printf("ERROR %s\n", geoErr.c_str());
@@ -956,6 +1079,7 @@ static int bake(const Scene& scene)
             {version, &NvFlowGridEmitterBoxParams_NvFlowReflectDataType, (NvFlowUint8**)boxPtrs.data(), activeBoxes},
             {version, &NvFlowGridEmitterMeshParams_NvFlowReflectDataType, (NvFlowUint8**)meshPtrs.data(), activeMeshes},
             {version, &NvFlowGridEmitterPointParams_NvFlowReflectDataType, (NvFlowUint8**)pointPtrs.data(), activePoints},
+            {version, &NvFlowGridEmitterTextureParams_NvFlowReflectDataType, (NvFlowUint8**)texturePtrs.data(), activeTextures},
             {version, &NvFlowGridOffscreenLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pOffscreen, 1u},
             {version, &NvFlowGridRenderLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pRender, 1u}
         };

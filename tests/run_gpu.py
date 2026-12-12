@@ -325,6 +325,127 @@ def moving_cube_push(push):
     return ahead[0]
 
 
+def still_cloud(radius=1.0):
+    """Smoke that fills a sphere without forcing any velocity."""
+    cloud = bpy.data.objects.new("cloud", None)
+    bpy.context.collection.objects.link(cloud)
+    smoke_emitter(cloud, radius_mode="CUSTOM", radius=radius, couple_velocity=0.0,
+                  temperature=0.0)
+    return cloud
+
+
+def add_field(kind, location=(0.0, 0.0, 0.0), rotation=(0.0, 0.0, 0.0), **settings):
+    ob = bpy.data.objects.new(kind.lower(), None)
+    bpy.context.collection.objects.link(ob)
+    ob.location, ob.rotation_euler = location, rotation
+    bpy.context.view_layer.objects.active = ob
+    ob.select_set(True)
+    bpy.ops.object.forcefield_toggle()
+    ob.field.type = kind
+    for k, v in settings.items():
+        setattr(ob.field, k, v)
+    return ob
+
+
+def case_field_wind():
+    """Wind along its Z axis (pointed at +x) accelerates the gas at Strength m/s^2."""
+    reset(frames=12)
+    still_cloud()
+    add_field("WIND", rotation=(0.0, np.pi / 2, 0.0), strength=2.0)
+    _, vel = bake("field_wind", velocity_frame=12)
+    v = vel((0.0, 0.0, 0.0))
+    expected = 2.0 * 12 / bpy.context.scene.render.fps
+    print("    gas velocity %s, ideal %.2f along x" % (np.round(v, 2), expected))
+    # the pressure solve resists the field's edges a little: ~0.85x the ideal
+    assert 0.6 * expected < v[0] < 1.2 * expected and abs(v[1]) < 0.1, v
+
+
+def field_velocity(name, kind, frames=12, **settings):
+    reset(frames=frames)
+    still_cloud()
+    add_field(kind, **settings)
+    return bake(name, velocity_frame=frames)[1]
+
+
+def case_field_vortex():
+    """Vortex: the gas turns counter-clockwise around the field's Z axis."""
+    vel = field_velocity("field_vortex", "VORTEX", strength=2.0)
+    vx, vy = vel((0.5, 0.0, 0.0)), vel((0.0, 0.5, 0.0))
+    print("    at +x %s, at +y %s" % (np.round(vx, 2), np.round(vy, 2)))
+    assert vx[1] > 0.3 and vy[0] < -0.3, (vx, vy)
+
+
+def case_field_force():
+    """Force is a source/sink: positive blows out, negative sucks in, Strength = speed at 1 m.
+
+    Checked late (frame 36) too: a source used to run away over time."""
+    for strength in (0.5, -0.5):
+        vel = field_velocity("field_force_%g" % strength, "FORCE", frames=36, strength=strength)
+        for d in ((1, 0, 0), (0, 1, 0), (0, 0, -1)):
+            v = np.dot(vel(d), d)
+            print("    strength %g, radial speed at 1 m %s: %.2f" % (strength, d, v))
+            assert abs(v - strength) < 0.25 * abs(strength), (strength, d, v)
+
+
+def case_field_max_distance():
+    """Max Distance limits where the field acts."""
+    vel = field_velocity("field_maxdist", "WIND", rotation=(0.0, np.pi / 2, 0.0), strength=2.0,
+                         use_max_distance=True, distance_max=0.4)
+    near, far = vel((0.0, 0.0, 0.0)), vel((0.0, 0.0, 0.9))
+    print("    inside %s, outside %s" % (np.round(near, 2), np.round(far, 2)))
+    assert near[0] > 0.3 and abs(far[0]) < 0.3 * near[0], (near, far)
+
+
+def case_field_drag():
+    """Drag holds back what the wind accelerates."""
+    reset(frames=24)
+    still_cloud()
+    add_field("WIND", rotation=(0.0, np.pi / 2, 0.0), strength=2.0)
+    free = bake("field_drag_off", velocity_frame=24)[1]((0.0, 0.0, 0.0))
+    add_field("DRAG", linear_drag=4.0)
+    held = bake("field_drag_on", velocity_frame=24)[1]((0.0, 0.0, 0.0))
+    print("    wind only %s, with drag %s" % (np.round(free, 2), np.round(held, 2)))
+    # terminal speed with linear drag k: a/k = 0.5 m/s
+    assert held[0] < 0.6 * free[0] and held[0] < 0.75, (free, held)
+
+
+def case_field_turbulence():
+    """Turbulence stirs still gas in every direction."""
+    vel = field_velocity("field_turbulence", "TURBULENCE", strength=4.0, size=0.5)
+    samples = np.array([vel(p) for p in [(x, y, 0.0) for x in (-0.5, 0.0, 0.5)
+                                         for y in (-0.5, 0.0, 0.5)]])
+    print("    speeds", np.round(np.linalg.norm(samples, axis=1), 2))
+    assert np.linalg.norm(samples, axis=1).mean() > 0.2
+    assert samples[:, 0].std() > 0.1 and samples[:, 1].std() > 0.1
+
+
+def channel_max(name, channel, frame):
+    _, channels = fbk.read_fbk(os.path.join(WORK, name, "flow_%06d.fbk" % frame))
+    ch = {c.name: c for c in channels}[channel]
+    return float(ch.values.max()) if ch.leaf_count else 0.0
+
+
+def case_combustion_toggle():
+    """Combustion off: fuel never ignites, but the heat still rises. On: it burns."""
+    for on in (True, False):
+        reset(frames=12)
+        bpy.context.scene.flow_smoke.combustion = on
+        ob = bpy.data.objects.new("fire", None)
+        bpy.context.collection.objects.link(ob)
+        ob.flow_emitter.enabled = True
+        ob.flow_emitter.preset = "FIRE"
+        ob.flow_emitter.velocity = (0.0, 0.0, 0.0)
+        name = "combustion_%s" % ("on" if on else "off")
+        _, vel = bake(name, velocity_frame=12)
+        flame = channel_max(name, "flame", 12)
+        rise = vel((0.0, 0.0, 0.3))[2]
+        print("    combustion %s: max flame %.3f, gas rising at %.2f m/s" % (on, flame, rise))
+        if on:
+            assert flame > 0.05, flame
+        else:
+            assert flame < 1e-3 and rise > 0.1, (flame, rise)
+
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith("case_")]
 failed = []
 for name, fn in CASES:

@@ -69,11 +69,23 @@ needs installing.
    * **Bounding Box**: cheaper, and what empties always use.
 
    Either way the obstacle pushes the gas as it moves (*Push Gas*).
-3. Choose a cache folder and a **Voxel Size**. Start around 0.02 m, then go
+3. Optional: add Blender force fields (*Add ▸ Force Field*). They push the
+   gas with their animated strength, falloff and Max Distance. A field
+   without a Max Distance acts in a box of *Extent* around it (Force Fields
+   panel). Supported types:
+   * **Wind**, **Vortex**, **Turbulence**: Strength is an acceleration in
+     m/s².
+   * **Drag**: *Linear* slows the gas down.
+   * **Force**: a blower (+) or vacuum (−). Strength is the gas speed 1 m
+     from the centre. A radial push on air only builds pressure, so Force
+     adds or removes gas at its centre instead.
+
+   *Force Field Strength* in the panel scales them all.
+4. Choose a cache folder and a **Voxel Size**. Start around 0.02 m, then go
    smaller for more detail.
-4. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
+5. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
    **Cancel** to stop. The volume shows up after the first frame.
-5. Render. Use the **Material** panel to adjust density, flame strength and
+6. Render. Use the **Material** panel to adjust density, flame strength and
    temperature.
 
 ### Laptop tips
@@ -133,7 +145,9 @@ the Linux tests.
 
 **Tested on a GPU (`tests/run_gpu.py`, run by hand):** sphere, mesh surface,
 vertex group, deforming mesh, mesh velocity, normal velocity and particle
-emitters; closed-mesh, open-plane, bounding-box and moving obstacles. Each case bakes a small scene and checks where the smoke ends up
+emitters; closed-mesh, open-plane, bounding-box and moving obstacles; wind,
+vortex, force (blow and suck), max distance, drag and turbulence fields;
+the combustion switch. Each case bakes a small scene and checks where the smoke ends up
 or how fast the gas moves. How the default physics values *feel* is not
 tested. If something looks wrong, send `flowbake.log` from the cache folder.
 

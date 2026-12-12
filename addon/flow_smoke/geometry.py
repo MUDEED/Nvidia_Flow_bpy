@@ -13,9 +13,10 @@ units; flowbake converts to Flow units.
          i32 corner vertex indices[C], f32 corner weights[C] (flags & 1)
          flags & 2: winding is mirrored (negative scale)
   points "FPNT" u32 count, f32 positions[3N], f32 velocities[3N]
-  grid   "FGRD" u32 resolution n, u32 enabled, f32 matrix[16] (row major),
-         f32 half size[3], f32 velocities[3n^3], f32 coupling rates[n^3]
-         (x varies fastest)
+  grid   "FGRD" u32 resolution n, u32 flags, f32 matrix[16] (row major),
+         f32 half size[3], f32 velocities[3n^3], f32 coupling rates[n^3],
+         f32 divergences[n^3] (flags & 2), x varies fastest
+         flags & 1: enabled
 """
 
 import struct
@@ -286,13 +287,16 @@ class GridStream:
         self.file = open(path, "wb")
         self.records = 0
 
-    def push(self, resolution, enabled, matrix, half_size, velocities, rates):
+    def push(self, resolution, enabled, matrix, half_size, velocities, rates, divergences=None):
         f = self.file
-        f.write(struct.pack("<4sII", b"FGRD", resolution, int(bool(enabled))))
+        flags = (1 if enabled else 0) | (2 if divergences is not None else 0)
+        f.write(struct.pack("<4sII", b"FGRD", resolution, flags))
         f.write(np.asarray(matrix, dtype="<f4").reshape(16).tobytes())
         f.write(np.asarray(half_size, dtype="<f4").reshape(3).tobytes())
         f.write(np.asarray(velocities, dtype="<f4").reshape(-1).tobytes())
         f.write(np.asarray(rates, dtype="<f4").reshape(-1).tobytes())
+        if divergences is not None:
+            f.write(np.asarray(divergences, dtype="<f4").reshape(-1).tobytes())
         self.records += 1
 
     def close(self):

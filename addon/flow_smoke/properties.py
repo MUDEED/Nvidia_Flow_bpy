@@ -183,6 +183,24 @@ class FlowObstacleSettings(bpy.types.PropertyGroup):
     )
 
 
+class FlowFieldSettings(bpy.types.PropertyGroup):
+    """Flow settings of a Blender force field (Physics > Force Field)."""
+    use: BoolProperty(
+        name="Affects Flow", default=True,
+        description="This force field pushes the Flow gas",
+    )
+    extent: FloatProperty(
+        name="Extent", default=2.0, min=0.01, soft_max=20.0, unit="LENGTH",
+        description="Half size of the box around the field where it acts, when the field has no "
+                    "Max Distance",
+    )
+    resolution: IntProperty(
+        name="Resolution", default=32, min=4, max=128,
+        description="Cells per side of the grid the field is sampled on every frame. Higher is "
+                    "more precise and slower to export",
+    )
+
+
 class FlowSceneSettings(bpy.types.PropertyGroup):
     # cache / frames
     cache_dir: StringProperty(name="Cache", subtype="DIR_PATH", default="//flow_cache/")
@@ -216,9 +234,15 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     buoyancy_per_smoke: FloatProperty(name="Smoke Buoyancy", default=0.0, soft_min=-5.0, soft_max=5.0)
     gravity: FloatVectorProperty(name="Gravity", subtype="ACCELERATION", size=3, default=(0.0, 0.0, -1.0),
                                  description="Flow's own gas gravity, much weaker than real gravity")
+    force_scale: FloatProperty(
+        name="Force Field Strength", default=1.0, min=0.0, soft_max=10.0,
+        description="Multiplies every force field. A field's Strength is an acceleration in m/s²",
+    )
 
     # combustion
-    combustion: BoolProperty(name="Combustion", default=True)
+    combustion: BoolProperty(name="Combustion", default=True,
+                             description="Fuel ignites and burns. Off: nothing burns, but heat "
+                                         "still rises and cools")
     ignition_temp: FloatProperty(name="Ignition Temperature", default=0.05, min=0.0)
     burn_per_temp: FloatProperty(name="Burn per Temperature", default=4.0, min=0.0)
     fuel_per_burn: FloatProperty(name="Fuel per Burn", default=0.25, min=0.0)
@@ -252,7 +276,7 @@ class FlowSceneSettings(bpy.types.PropertyGroup):
     status: StringProperty(default="", options={"SKIP_SAVE"})
 
 
-classes = (FlowEmitterSettings, FlowObstacleSettings, FlowSceneSettings)
+classes = (FlowEmitterSettings, FlowObstacleSettings, FlowFieldSettings, FlowSceneSettings)
 
 
 def register():
@@ -260,11 +284,13 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Object.flow_emitter = bpy.props.PointerProperty(type=FlowEmitterSettings)
     bpy.types.Object.flow_obstacle = bpy.props.PointerProperty(type=FlowObstacleSettings)
+    bpy.types.Object.flow_field = bpy.props.PointerProperty(type=FlowFieldSettings)
     bpy.types.Scene.flow_smoke = bpy.props.PointerProperty(type=FlowSceneSettings)
 
 
 def unregister():
     del bpy.types.Scene.flow_smoke
+    del bpy.types.Object.flow_field
     del bpy.types.Object.flow_obstacle
     del bpy.types.Object.flow_emitter
     for cls in reversed(classes):
