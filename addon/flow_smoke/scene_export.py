@@ -148,9 +148,19 @@ def _motion(frames, i, fps, position):
     return (next_p - prev_p) * (fps / span) if span else p * 0.0
 
 
-def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
+STATE_NAME = "flow_state.bin"
+
+
+def write_scene_file(path, scene, out_dir, device_index=-1, progress=None, resume_state=None,
+                     resume_frame=None):
+    """Writes scene.txt and the geometry files next to it; returns (start, end, emitter count).
+
+    flowbake saves its state after every frame to STATE_NAME in out_dir. To resume, pass that
+    file and the frame it holds: the export then starts at that frame."""
     s = scene.flow_smoke
     start, end = frame_range(scene)
+    if resume_state:
+        start = resume_frame
     fps = scene.render.fps / scene.render.fps_base
     emitters = emitter_objects(scene)
     obstacles = obstacle_objects(scene)
@@ -211,7 +221,10 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
         "smoke_damping %.9g" % s.smoke_damping,
         "velocity_damping %.9g" % s.velocity_damping,
         "export_velocity %d" % int(s.export_velocity),
+        "state_file %s" % os.path.join(out_dir, STATE_NAME),
     ]
+    if resume_state:
+        lines.append("resume_state %s" % resume_state)
     for ob in emitters:
         em = ob.flow_emitter
         frames = samples[ob.name]

@@ -85,6 +85,11 @@ needs installing.
    smaller for more detail.
 5. **Bake Flow Smoke**. You can keep working while it runs; press `Esc` or
    **Cancel** to stop. The volume shows up after the first frame.
+   After a cancelled bake, or after raising the end frame, **Resume from N**
+   continues where the bake stopped and keeps the frames before it. Settings
+   you change before resuming apply from frame N on. Only the last finished
+   frame is saved, so a finished bake can be extended but not restarted from
+   an earlier frame.
 6. Render. Use the **Material** panel to adjust density, flame strength and
    temperature.
 
@@ -147,7 +152,8 @@ the Linux tests.
 vertex group, deforming mesh, mesh velocity, normal velocity and particle
 emitters; closed-mesh, open-plane, bounding-box and moving obstacles; wind,
 vortex, force (blow and suck), max distance, drag and turbulence fields;
-the combustion switch. Each case bakes a small scene and checks where the smoke ends up
+the combustion switch; resuming a bake (a bake resumed halfway matches an
+uninterrupted one to within 0.5% of the smoke). Each case bakes a small scene and checks where the smoke ends up
 or how fast the gas moves. How the default physics values *feel* is not
 tested. If something looks wrong, send `flowbake.log` from the cache folder.
 

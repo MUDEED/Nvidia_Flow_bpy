@@ -24,6 +24,7 @@
 #include "NvFlowLoader.h"
 #include "FbkWriter.h"
 #include "GeometryReader.h"
+#include "StateFile.h"
 #include "VulkanQuery.h"
 
 // ------------------------------------------------------------------ Scene ----
@@ -92,6 +93,8 @@ struct Field
 struct Scene
 {
     std::string outDir = ".";
+    std::string stateFile;         // solver state written after every frame (empty = none)
+    std::string resumeState;       // state to restore at frame_start (empty = fresh bake)
     int frameStart = 1;
     int frameEnd = 100;
     float fps = 24.f;
@@ -158,6 +161,8 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
 #define I1(name, field) else if (!strcmp(key, name)) { scene->field = atoi(rest); }
 #define EF1(name, field) else if (!strcmp(key, name) && cur) { cur->field = (float)atof(rest); }
         if (!strcmp(key, "out_dir")) { scene->outDir = rest; }
+        else if (!strcmp(key, "state_file")) { scene->stateFile = rest; }
+        else if (!strcmp(key, "resume_state")) { scene->resumeState = rest; }
         I1("frame_start", frameStart)
         I1("frame_end", frameEnd)
         F1("fps", fps)
@@ -742,9 +747,95 @@ static void fillPointEmitter(NvFlowEmitterPointParams* pp, const Emitter& em, co
     pp->pointVelocityVersion = version;
 }
 
+// Mirrors Flow's TimeStepper (Grid.cpp) so the leftover time can be saved with
+// the state: a resumed bake then takes its steps at the same moments.
+struct StepMirror
+{
+    float timeError = 0.f;
+
+    void update(float dt, float stepsPerSecond, unsigned maxSteps, bool active)
+    {
+        // with no active blocks Flow votes 1 step per second, at most 1 step
+        const float fixedDt = 1.f / (active ? stepsPerSecond : 1.f);
+        const float maxTimeError = 4.f / (active ? stepsPerSecond : 1.f);
+        const int limit = active ? (int)maxSteps : 1;
+        timeError += dt;
+        int numSteps = (int)floorf(timeError / fixedDt);
+        if (numSteps < 0) numSteps = 0;
+        if (numSteps > limit) numSteps = limit;
+        timeError -= fixedDt * (float)numSteps;
+        if (timeError > maxTimeError) timeError = maxTimeError;
+    }
+};
+
+// Restores a saved state: one NanoVDB emitter pass sets smoke, temperature,
+// fuel and burn and the velocity before the pressure solve, a second sets the
+// velocity again after it, so the step reproduces the saved frame.
+static void fillRestoreEmitter(NvFlowEmitterNanoVdbParams* p, const SimState& state, bool postPressure,
+    NvFlowUint64 luid, NvFlowUint64 version)
+{
+    *p = NvFlowEmitterNanoVdbParams_default;
+    p->luid = luid;
+    p->enabled = NV_FLOW_TRUE;
+    p->layer = 0;
+    p->allocationScale = 1.f;
+    p->allocateActiveLeaves = NV_FLOW_TRUE;
+    p->velocityIsWorldSpace = NV_FLOW_TRUE;
+    p->applyPostPressure = postPressure ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    p->minDistance = -NV_FLOW_INFINITY;
+    p->maxDistance = NV_FLOW_INFINITY;
+    const float hard = 1.0e5f;
+    p->coupleRateVelocity = hard;
+    p->coupleRateDivergence = 0.f;
+    p->coupleRateTemperature = postPressure ? 0.f : hard;
+    p->coupleRateFuel = postPressure ? 0.f : hard;
+    p->coupleRateBurn = postPressure ? 0.f : hard;
+    p->coupleRateSmoke = postPressure ? 0.f : hard;
+    p->temperature = 0.f;
+    p->fuel = 0.f;
+    p->burn = 0.f;
+    p->smoke = 0.f;
+
+    auto bind = [&](const char* name, NvFlowUint** data, NvFlowUint64* count, NvFlowUint64* ver)
+    {
+        const StateChannel* ch = state.find(name);
+        if (ch && !ch->words.empty())
+        {
+            *data = (NvFlowUint*)ch->words.data();
+            *count = ch->words.size();
+            *ver = version;
+        }
+    };
+    bind("velocity", &p->nanoVdbVelocities, &p->nanoVdbVelocityCount, &p->nanoVdbVelocityVersion);
+    if (!postPressure)
+    {
+        bind("smoke", &p->nanoVdbSmokes, &p->nanoVdbSmokeCount, &p->nanoVdbSmokeVersion);
+        bind("temperature", &p->nanoVdbTemperatures, &p->nanoVdbTemperatureCount, &p->nanoVdbTemperatureVersion);
+        bind("fuel", &p->nanoVdbFuels, &p->nanoVdbFuelCount, &p->nanoVdbFuelVersion);
+        bind("burn", &p->nanoVdbBurns, &p->nanoVdbBurnCount, &p->nanoVdbBurnVersion);
+    }
+}
+
 static int bake(const Scene& scene)
 {
     const float s = scene.scale;
+
+    SimState resume;
+    const bool resuming = !scene.resumeState.empty();
+    if (resuming)
+    {
+        std::string stateErr;
+        if (!readState(scene.resumeState, &resume, &stateErr))
+        {
+            printf("ERROR %s\n", stateErr.c_str());
+            return 1;
+        }
+        if (resume.frame != scene.frameStart)
+        {
+            printf("ERROR resume state is for frame %d, the scene starts at frame %d\n", resume.frame, scene.frameStart);
+            return 1;
+        }
+    }
 
     // open the geometry files first: a missing one should fail before the GPU starts
     std::vector<EmitterRuntime> emitterRt(scene.emitters.size());
@@ -870,7 +961,8 @@ static int bake(const Scene& scene)
     simParams.nanoVdbExport.temperatureEnabled = NV_FLOW_TRUE;
     simParams.nanoVdbExport.fuelEnabled = NV_FLOW_TRUE;
     simParams.nanoVdbExport.burnEnabled = NV_FLOW_TRUE;
-    simParams.nanoVdbExport.velocityEnabled = scene.exportVelocity ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    // the velocity is always read back: the saved state needs it
+    simParams.nanoVdbExport.velocityEnabled = NV_FLOW_TRUE;
 
     NvFlowGridOffscreenLayerParams offscreenParams = NvFlowGridOffscreenLayerParams_default;
     offscreenParams.luid = 2u;
@@ -893,13 +985,19 @@ static int bake(const Scene& scene)
     std::vector<NvFlowEmitterPointParams*> pointPtrs(points.size());
     std::vector<NvFlowEmitterTextureParams> textures(scene.fields.size(), NvFlowEmitterTextureParams_default);
     std::vector<NvFlowEmitterTextureParams*> texturePtrs(textures.size());
+    NvFlowEmitterNanoVdbParams restores[2];
+    NvFlowEmitterNanoVdbParams* restorePtrs[2] = {&restores[0], &restores[1]};
+    StepMirror stepper;
+    double simTime = 0.0;
     std::string geoErr;
 
     NvFlowGridParams* paramSrc = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.paramSrcNamed);
     NvFlowGridParams* gridParams = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.gridParamsNamed);
 
+    // frame_start is the frame the state was saved at: it is restored, not written
+    const int outputFrames = resuming ? frameCount - 1 : frameCount;
     printf("START frames=%d emitters=%zu (mesh %zu, particles %zu) obstacles=%zu fields=%zu cell=%g\n",
-        frameCount, scene.emitters.size(), meshEmitterCount, pointEmitterCount, scene.obstacles.size(),
+        outputFrames, scene.emitters.size(), meshEmitterCount, pointEmitterCount, scene.obstacles.size(),
         scene.fields.size(), scene.cellSize);
     fflush(stdout);
 
@@ -1069,6 +1167,26 @@ static int bake(const Scene& scene)
             break;
         }
 
+        // Restoring: only the saved state acts, for exactly one step, with
+        // Flow's leftover time carried over (this frame's geometry was still
+        // read above, to keep the streams in step).
+        const bool restoring = resuming && frameIdx == 0;
+        uint64_t activeRestores = 0u;
+        float frameDt = dt;
+        if (restoring)
+        {
+            activeEmitters = activeBoxes = activeMeshes = activePoints = activeTextures = 0u;
+            fillRestoreEmitter(&restores[0], resume, false, 600000u, version);
+            fillRestoreEmitter(&restores[1], resume, true, 600001u, version);
+            activeRestores = 2u;
+            const float fixedDt = 1.f / scene.stepsPerSecond;
+            frameDt = fixedDt + resume.timeError;
+            if (floorf(frameDt / fixedDt) < 1.f)
+            {
+                frameDt = fixedDt * 1.0001f;
+            }
+        }
+
         NvFlowGridSimulateLayerParams* pSim = &simParams;
         NvFlowGridOffscreenLayerParams* pOffscreen = &offscreenParams;
         NvFlowGridRenderLayerParams* pRender = &renderParams;
@@ -1080,12 +1198,14 @@ static int bake(const Scene& scene)
             {version, &NvFlowGridEmitterMeshParams_NvFlowReflectDataType, (NvFlowUint8**)meshPtrs.data(), activeMeshes},
             {version, &NvFlowGridEmitterPointParams_NvFlowReflectDataType, (NvFlowUint8**)pointPtrs.data(), activePoints},
             {version, &NvFlowGridEmitterTextureParams_NvFlowReflectDataType, (NvFlowUint8**)texturePtrs.data(), activeTextures},
+            {version, &NvFlowGridEmitterNanoVdbParams_NvFlowReflectDataType, (NvFlowUint8**)restorePtrs, activeRestores},
             {version, &NvFlowGridOffscreenLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pOffscreen, 1u},
             {version, &NvFlowGridRenderLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pRender, 1u}
         };
         NvFlowDatabaseSnapshot snapshot = {version, typeSnapshots, sizeof(typeSnapshots) / sizeof(typeSnapshots[0])};
-        const double absoluteSimTime = (double)(frameIdx + 1) * (double)dt;
-        NvFlowGridParamsDescSnapshot descSnapshot = {snapshot, absoluteSimTime, dt, NV_FLOW_FALSE, nullptr, 0u};
+        simTime += (double)frameDt;
+        const double absoluteSimTime = simTime;
+        NvFlowGridParamsDescSnapshot descSnapshot = {snapshot, absoluteSimTime, frameDt, NV_FLOW_FALSE, nullptr, 0u};
         inst.loader.gridParamsInterface.commitParams(paramSrc, &descSnapshot);
 
         // simulate
@@ -1121,6 +1241,17 @@ static int bake(const Scene& scene)
             }
         }
 
+        const bool active = inst.loader.gridInterface.getActiveBlockCount(inst.grid) > 0u;
+        if (restoring)
+        {
+            // Flow is left with exactly the saved leftover time
+            stepper.timeError = resume.timeError;
+            printf("RESUMED %d blocks=%u\n", frame, inst.loader.gridInterface.getActiveBlockCount(inst.grid));
+            fflush(stdout);
+            continue;
+        }
+        stepper.update(dt, scene.stepsPerSecond, simParams.maxStepsPerSimulate, active);
+
         std::vector<Channel> channels;
         channels.push_back({"density", readback ? readback->smokeNanoVdbReadback : nullptr, readback ? readback->smokeNanoVdbReadbackSize : 0u});
         channels.push_back({"temperature", readback ? readback->temperatureNanoVdbReadback : nullptr, readback ? readback->temperatureNanoVdbReadbackSize : 0u});
@@ -1137,11 +1268,25 @@ static int bake(const Scene& scene)
             result = 4;
             break;
         }
+        if (!scene.stateFile.empty())
+        {
+            std::vector<StateSource> state;
+            state.push_back({"smoke", readback ? readback->smokeNanoVdbReadback : nullptr, readback ? readback->smokeNanoVdbReadbackSize : 0u});
+            state.push_back({"temperature", readback ? readback->temperatureNanoVdbReadback : nullptr, readback ? readback->temperatureNanoVdbReadbackSize : 0u});
+            state.push_back({"fuel", readback ? readback->fuelNanoVdbReadback : nullptr, readback ? readback->fuelNanoVdbReadbackSize : 0u});
+            state.push_back({"burn", readback ? readback->burnNanoVdbReadback : nullptr, readback ? readback->burnNanoVdbReadbackSize : 0u});
+            state.push_back({"velocity", readback ? readback->velocityNanoVdbReadback : nullptr, readback ? readback->velocityNanoVdbReadbackSize : 0u});
+            if (!writeState(scene.stateFile, frame, stepper.timeError, scene.cellSize, scene.scale, state))
+            {
+                result = 4;
+                break;
+            }
+        }
 
         NvFlowDeviceMemoryStats mem = {};
         inst.loader.deviceInterface.getMemoryStats(inst.device, &mem);
         printf("FRAME %d %d leaves=%llu blocks=%u vram_mb=%llu\n",
-            frame, frameCount, (unsigned long long)totalLeaves,
+            frame, outputFrames, (unsigned long long)totalLeaves,
             inst.loader.gridInterface.getActiveBlockCount(inst.grid),
             (unsigned long long)(mem.deviceMemoryBytes >> 20u));
         fflush(stdout);

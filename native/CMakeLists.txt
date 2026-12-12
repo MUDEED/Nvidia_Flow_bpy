@@ -11,7 +11,7 @@ endif()
 
 # flowbake only uses Flow's headers: nvflow.dll / nvflowext.dll are loaded at
 # runtime from the folder next to the executable (copied there after the build).
-add_executable(flowbake flowbake/flowbake.cpp flowbake/FbkWriter.h flowbake/GeometryReader.h flowbake/VulkanQuery.h)
+add_executable(flowbake flowbake/flowbake.cpp flowbake/FbkWriter.h flowbake/GeometryReader.h flowbake/StateFile.h flowbake/VulkanQuery.h)
 target_include_directories(flowbake PRIVATE
   flowbake
   "${FLOW_SDK_DIR}/include/nvflow"

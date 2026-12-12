@@ -446,6 +446,99 @@ def case_combustion_toggle():
             assert flame < 1e-3 and rise > 0.1, (flame, rise)
 
 
+def run_flowbake(out, path):
+    proc = subprocess.run([EXE, path], cwd=os.path.dirname(EXE), capture_output=True, text=True,
+                          timeout=600)
+    log = proc.stdout + proc.stderr
+    if proc.returncode != 0 or "ERROR" in log:
+        raise AssertionError("%s: flowbake failed (%d):\n%s" % (out, proc.returncode, log[-2000:]))
+    return log
+
+
+def density_cells(out, frame):
+    """{voxel index: density} of one baked frame."""
+    _, channels = fbk.read_fbk(os.path.join(out, "flow_%06d.fbk" % frame))
+    ch = {c.name: c for c in channels}["density"]
+    if ch.leaf_count == 0:
+        return {}
+    n = np.arange(512)
+    local = np.stack([n // 64, (n // 8) % 8, n % 8], axis=1)
+    idx = (ch.origins[:, None, :] + local[None]).reshape(-1, 3)
+    vals = ch.values.reshape(-1)
+    keep = vals > 1e-4
+    return dict(zip(map(tuple, idx[keep]), vals[keep]))
+
+
+def density_difference(a, b):
+    """Summed |a - b| over summed a."""
+    keys = set(a) | set(b)
+    diff = sum(abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in keys)
+    return diff / max(sum(a.values()), 1e-9)
+
+
+def resume_scene():
+    """A moving emitter, a mesh obstacle and wind: everything that streams per frame."""
+    reset(frames=24)
+    bpy.context.scene.flow_smoke.vorticity = 0.3
+    ob = rising_smoke(radius=0.2)
+    ob.location.x = -0.4
+    ob.keyframe_insert("location", frame=1)
+    ob.location.x = 0.4
+    ob.keyframe_insert("location", frame=24)
+    bpy.ops.mesh.primitive_cube_add(size=0.4, location=(0.0, 0.0, 0.9))
+    bpy.context.active_object.flow_obstacle.enabled = True
+    add_field("WIND", location=(0.0, -1.0, 1.0), rotation=(-1.5708, 0.0, 0.0), strength=2.0)
+
+
+def case_resume():
+    """Baking 1-11 then resuming to 24 matches one bake of 1-24 (11 frames end mid-step)."""
+    from flow_smoke import bake as bake_ops
+    scene = bpy.context.scene
+    resume_scene()
+    full = os.path.join(WORK, "resume_full")
+    os.makedirs(full, exist_ok=True)
+    scene_export.write_scene_file(os.path.join(full, "scene.txt"), scene, full)
+    run_flowbake(full, os.path.join(full, "scene.txt"))
+
+    # same scene again: how much two identical bakes differ on this GPU
+    again = os.path.join(WORK, "resume_again")
+    os.makedirs(again, exist_ok=True)
+    scene_export.write_scene_file(os.path.join(again, "scene.txt"), scene, again)
+    run_flowbake(again, os.path.join(again, "scene.txt"))
+
+    part = os.path.join(WORK, "resume_part")
+    os.makedirs(part, exist_ok=True)
+    scene.frame_end = 11
+    scene_export.write_scene_file(os.path.join(part, "scene.txt"), scene, part)
+    run_flowbake(part, os.path.join(part, "scene.txt"))
+    assert bake_ops.saved_frame(part) == 11, bake_ops.saved_frame(part)
+    scene.frame_end = 24
+    assert bake_ops.resume_frame(scene, part) == 11
+    scene_export.write_scene_file(os.path.join(part, "scene.txt"), scene, part,
+                                  resume_state=bake_ops.state_path(part), resume_frame=11)
+    log = run_flowbake(part, os.path.join(part, "scene.txt"))
+    assert "RESUMED 11" in log, log[-500:]
+    assert bake_ops.saved_frame(part) == 24
+
+    # without the restore: a bake that simply starts at 11
+    cold = os.path.join(WORK, "resume_cold")
+    os.makedirs(cold, exist_ok=True)
+    scene.flow_smoke.use_scene_range = False
+    scene.flow_smoke.frame_start, scene.flow_smoke.frame_end = 11, 24
+    scene_export.write_scene_file(os.path.join(cold, "scene.txt"), scene, cold)
+    run_flowbake(cold, os.path.join(cold, "scene.txt"))
+    scene.flow_smoke.use_scene_range = True
+
+    for f in (12, 16, 24):
+        ref = density_cells(full, f)
+        noise = density_difference(ref, density_cells(again, f))
+        resumed = density_difference(ref, density_cells(part, f))
+        fresh = density_difference(ref, density_cells(cold, f))
+        print("    frame %d: rebake %.3f, resumed %.3f, cold start %.3f (relative density difference)"
+              % (f, noise, resumed, fresh))
+        assert resumed < max(0.1, 3.0 * noise) and resumed < 0.25 * fresh, (resumed, noise, fresh)
+
+
 CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith("case_")]
 failed = []
 for name, fn in CASES:

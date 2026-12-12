@@ -34,6 +34,9 @@ class FLOW_PT_main(FlowPanel, bpy.types.Panel):
             row.operator("flow_smoke.cancel", icon="CANCEL")
         else:
             row.operator("flow_smoke.bake", icon="PHYSICS")
+            frame = bake.resume_frame(context.scene, bake.cache_dir(context))
+            if frame is not None:
+                row.operator("flow_smoke.resume", text="Resume from %d" % (frame + 1), icon="PLAY")
         row = layout.row(align=True)
         row.operator("flow_smoke.load", icon="FILE_REFRESH")
         row.operator("flow_smoke.free", icon="TRASH")
