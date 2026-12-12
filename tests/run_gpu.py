@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""GPU test: builds small scenes in Blender, exports them, runs the real
+flowbake on the GPU and checks where the smoke ends up.
+
+usage: blender -b --factory-startup --python tests/run_gpu.py -- <flowbake executable> [case ...]
+
+flowbake's folder must hold nvflow/nvflowext (the build copies them there).
+"""
+import os
+import subprocess
+import sys
+import tempfile
+
+import bpy
+import numpy as np
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "addon"))
+import flow_smoke  # noqa: E402
+from flow_smoke import fbk, scene_export  # noqa: E402
+
+args = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+EXE = os.path.abspath(args[0])
+ONLY = set(args[1:])
+WORK = tempfile.mkdtemp(prefix="flow_gpu_")
+flow_smoke.register()
+
+
+def reset(frames=10, voxel=0.05):
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob)
+    for coll in (bpy.data.meshes, bpy.data.particles, bpy.data.armatures):
+        for block in list(coll):
+            coll.remove(block)
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, frames
+    scene.frame_set(1)
+    s = scene.flow_smoke
+    s.use_scene_range = True
+    s.voxel_size = voxel
+    s.vorticity = 0.0
+    return scene
+
+
+def smoke_emitter(ob, **kw):
+    em = ob.flow_emitter
+    em.enabled = True
+    em.preset = "SMOKE"
+    em.velocity = (0.0, 0.0, 0.0)
+    for k, v in kw.items():
+        setattr(em, k, v)
+    return em
+
+
+def bake(name, velocity_frame=None):
+    """Bake the current scene; returns {frame: Nx3 world positions with smoke}.
+
+    With velocity_frame, also returns a function giving that frame's mean gas
+    velocity near a point."""
+    scene = bpy.context.scene
+    scene.flow_smoke.export_velocity = velocity_frame is not None
+    out = os.path.join(WORK, name)
+    os.makedirs(out, exist_ok=True)
+    path = os.path.join(out, "scene.txt")
+    start, end, _ = scene_export.write_scene_file(path, scene, out)
+    proc = subprocess.run([EXE, path], cwd=os.path.dirname(EXE), capture_output=True, text=True,
+                          timeout=600)
+    log = proc.stdout + proc.stderr
+    with open(os.path.join(out, "flowbake.log"), "w") as f:
+        f.write(log)
+    if proc.returncode != 0 or "ERROR" in log:
+        raise AssertionError("%s: flowbake failed (%d):\n%s" % (name, proc.returncode, log[-2000:]))
+    result = {}
+    for frame in range(start, end + 1):
+        _, channels = fbk.read_fbk(os.path.join(out, "flow_%06d.fbk" % frame))
+        ch = {c.name: c for c in channels}
+        result[frame] = smoke_points(ch["density"])
+        if frame == velocity_frame:
+            vel_channel = ch["velocity"]
+    if velocity_frame is None:
+        return result
+    return result, velocity_sampler(vel_channel)
+
+
+def cell_centres(ch):
+    n = np.arange(512)
+    local = np.stack([n // 64, (n // 8) % 8, n % 8], axis=1)
+    idx = (ch.origins[:, None, :] + local[None] + 0.5).reshape(-1, 3)
+    m = np.asarray(ch.map, dtype=np.float64)
+    return idx @ m[:9].reshape(3, 3).T + m[9:12]
+
+
+def velocity_sampler(ch):
+    pos = cell_centres(ch)
+    vel = ch.values.reshape(-1, 3)
+    cell = np.linalg.norm(np.asarray(ch.map[:3]))
+
+    def at(p):
+        sel = np.linalg.norm(pos - np.asarray(p), axis=1) < cell
+        return vel[sel].mean(0) if sel.any() else np.zeros(3)
+    return at
+
+
+def smoke_points(ch, threshold=0.02):
+    if ch.leaf_count == 0:
+        return np.zeros((0, 3))
+    vals = ch.values.reshape(ch.leaf_count, 512, -1)[..., 0]
+    leaf, n = np.nonzero(vals > threshold)
+    local = np.stack([n // 64, (n // 8) % 8, n % 8], axis=1)
+    idx = ch.origins[leaf] + local + 0.5
+    m = np.asarray(ch.map, dtype=np.float64)
+    return idx @ m[:9].reshape(3, 3).T + m[9:12]
+
+
+def describe(name, pts):
+    if len(pts) == 0:
+        print("  %-12s empty" % name)
+        return
+    print("  %-12s n=%6d centre=%s min=%s max=%s" % (
+        name, len(pts), np.round(pts.mean(0), 2), np.round(pts.min(0), 2), np.round(pts.max(0), 2)))
+
+
+# ---------------------------------------------------------------- cases ----
+
+def case_mesh_surface():
+    """A cube mesh emits from its surface, where the cube is."""
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=1.0, location=(2.0, 0.0, 0.0))
+    smoke_emitter(bpy.context.object, source="MESH", surface_distance=0.05)
+    pts = bake("mesh_surface")[3]
+    describe("frame 3", pts)
+    assert len(pts) > 100
+    assert np.allclose(pts.mean(0)[:2], (2.0, 0.0), atol=0.15), pts.mean(0)
+    inside = np.all(np.abs(pts - (2.0, 0.0, 0.0)) < 0.65, axis=1)
+    assert inside.mean() > 0.9, inside.mean()
+
+
+def case_mesh_vertex_group():
+    """Only the top half of the cube is weighted: the smoke starts there."""
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=1.0)
+    ob = bpy.context.object
+    vg = ob.vertex_groups.new(name="top")
+    vg.add([v.index for v in ob.data.vertices if v.co.z > 0.0], 1.0, "REPLACE")
+    smoke_emitter(ob, source="MESH", vertex_group="top", surface_distance=0.05)
+    pts = bake("mesh_vgroup")[2]
+    describe("frame 2", pts)
+    assert len(pts) > 50
+    top, bottom = (pts[:, 2] > 0.25).sum(), (pts[:, 2] < -0.25).sum()
+    assert top > 3 * max(bottom, 1), (top, bottom)
+
+
+def case_sphere_velocity():
+    """Reference: the sphere emitter's velocity carries the smoke up."""
+    reset(frames=12)
+    ob = bpy.data.objects.new("e", None)
+    bpy.context.collection.objects.link(ob)
+    smoke_emitter(ob, radius_mode="CUSTOM", radius=0.3, velocity=(0.0, 0.0, 3.0),
+                  couple_velocity=20.0)
+    pts = bake("sphere_velocity")[12]
+    describe("frame 12", pts)
+    assert pts[:, 2].max() > 0.6
+
+
+def case_mesh_velocity():
+    """The mesh emitter's constant velocity carries the smoke up."""
+    reset(frames=12)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.3)
+    smoke_emitter(bpy.context.object, source="MESH", velocity=(0.0, 0.0, 3.0),
+                  couple_velocity=20.0, couple_smoke=20.0)
+    pts = bake("mesh_velocity")[12]
+    describe("frame 12", pts)
+    assert pts[:, 2].max() > 0.6
+
+
+def case_mesh_normal_velocity():
+    """Normal velocity blows smoke outward in every direction, also down."""
+    reset(frames=12)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.3)
+    smoke_emitter(bpy.context.object, source="MESH", normal_velocity=3.0, couple_velocity=20.0,
+                  couple_smoke=20.0)
+    frames, vel = bake("mesh_normal", velocity_frame=6)
+    describe("frame 12", frames[12])
+    for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)):
+        v = vel(np.asarray(d) * 0.45)
+        print("    velocity at", d, np.round(v, 2))
+        # leaving the 0.3 sphere at 3 m/s, spreading as 1/r^2: about 1.3 m/s at 0.45
+        assert 0.8 < np.dot(v, d) < 2.5, (d, v)
+
+
+def case_mesh_deform():
+    """A shape key moves the mesh: emission follows the deformed surface."""
+    reset(frames=8)
+    bpy.ops.mesh.primitive_cube_add(size=0.4)
+    ob = bpy.context.object
+    ob.shape_key_add(name="Basis")
+    key = ob.shape_key_add(name="moved")
+    for v in key.data:
+        v.co.x += 2.0
+    key.value = 0.0
+    key.keyframe_insert("value", frame=1)
+    key.value = 1.0
+    key.keyframe_insert("value", frame=2)
+    smoke_emitter(ob, source="MESH")
+    smoke = ob.flow_emitter
+    smoke.active = True
+    pts = bake("mesh_deform")[8]
+    describe("frame 8", pts)
+    assert pts[:, 0].max() > 1.9, "smoke should reach the deformed position"
+
+
+def case_particles():
+    """Particles flying up emit smoke along their way."""
+    reset(frames=20)
+    bpy.ops.mesh.primitive_plane_add(size=1.0)
+    ob = bpy.context.object
+    ob.modifiers.new("psys", "PARTICLE_SYSTEM")
+    ps = ob.particle_systems[0]
+    st = ps.settings
+    st.count, st.frame_start, st.frame_end, st.lifetime = 200, 1, 10, 100
+    st.normal_factor = 3.0
+    st.effector_weights.gravity = 0.0
+    st.particle_size = 0.05
+    smoke_emitter(ob, source="PARTICLES", particle_system=ps.name, couple_smoke=50.0)
+    pts = bake("particles")[20]
+    describe("frame 20", pts)
+    assert len(pts) > 50
+    assert pts[:, 2].max() > 1.0, "smoke should follow the particles up"
+
+
+CASES = [(n[5:], f) for n, f in sorted(globals().items()) if n.startswith("case_")]
+failed = []
+for name, fn in CASES:
+    if ONLY and name not in ONLY:
+        continue
+    print("==", name)
+    try:
+        fn()
+        print("   ok")
+    except Exception as ex:  # report all cases
+        import traceback
+        traceback.print_exc()
+        failed.append(name)
+print("work dir:", WORK)
+print("FAILED: " + ", ".join(failed) if failed else "ALL GPU CASES OK")
+sys.stdout.flush()
+os._exit(1 if failed else 0)

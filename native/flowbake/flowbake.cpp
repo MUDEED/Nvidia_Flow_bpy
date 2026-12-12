@@ -23,6 +23,7 @@
 
 #include "NvFlowLoader.h"
 #include "FbkWriter.h"
+#include "GeometryReader.h"
 #include "VulkanQuery.h"
 
 // ------------------------------------------------------------------ Scene ----
@@ -39,8 +40,19 @@ struct EmitterFrame
     int enabled = 1;
 };
 
+enum EmitterSource
+{
+    eSourceSphere = 0,
+    eSourceMesh = 1,
+    eSourcePoints = 2,
+};
+
 struct Emitter
 {
+    int source = eSourceSphere;
+    std::string geometryFile;     // mesh / points: one record per frame
+    float bandMin = 0.f;          // mesh: signed distance range to fill, Blender units
+    float bandMax = 0.05f;
     float coupleRateVelocity = 2.f;
     float coupleRateTemperature = 2.f;
     float coupleRateFuel = 2.f;
@@ -174,6 +186,20 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
         EF1("couple_smoke", coupleRateSmoke)
         EF1("couple_burn", coupleRateBurn)
         else if (!strcmp(key, "multisample") && cur) { cur->multisample = atoi(rest); }
+        else if (!strcmp(key, "source") && cur)
+        {
+            if (!strcmp(rest, "mesh")) cur->source = eSourceMesh;
+            else if (!strcmp(rest, "points")) cur->source = eSourcePoints;
+            else if (!strcmp(rest, "sphere")) cur->source = eSourceSphere;
+            else
+            {
+                *err = std::string("unknown emitter source '") + rest + "'";
+                fclose(f);
+                return false;
+            }
+        }
+        else if (!strcmp(key, "geometry_file") && cur) { cur->geometryFile = rest; }
+        else if (!strcmp(key, "mesh_band") && cur) { sscanf(rest, "%f %f", &cur->bandMin, &cur->bandMax); }
         else if (!strcmp(key, "f") && cur)
         {
             EmitterFrame fr;
@@ -240,6 +266,14 @@ static bool parseScene(const char* path, Scene* scene, std::string* err)
     {
         *err = "cell_size, fps and scale must be positive";
         return false;
+    }
+    for (const Emitter& em : scene->emitters)
+    {
+        if (em.source != eSourceSphere && em.geometryFile.empty())
+        {
+            *err = "mesh / points emitter without a geometry_file";
+            return false;
+        }
     }
     return true;
 }
@@ -383,8 +417,174 @@ static std::string framePath(const Scene& scene, int frame)
     return dir + name;
 }
 
+// Geometry streamed from the add-on's per-object files, plus the per-corner
+// coupling rates built from a mesh's vertex-group weights.
+struct EmitterRuntime
+{
+    GeometryReader reader;
+    MeshFrame mesh;
+    PointFrame points;
+    std::vector<float> rateVelocity, rateTemperature, rateFuel, rateBurn, rateSmoke;
+};
+
+static void weightRates(const std::vector<float>& weights, float rate, std::vector<float>* out)
+{
+    out->resize(weights.size());
+    for (size_t i = 0u; i < weights.size(); i++)
+    {
+        (*out)[i] = rate * weights[i];
+    }
+}
+
+// A mesh emitter is submitted twice: once for density with the band the user
+// set, once for velocity. A zero coupling makes Flow skip the other pass.
+// The velocity band reaches through the inside of a closed mesh, so the gas
+// in it moves like an inflow object (forcing only a thin shell is undone by
+// the pressure solve), and is at least two velocity cells wide (Flow's
+// velocity grid is half the density resolution).
+static void fillMeshEmitter(NvFlowEmitterMeshParams* mp, const Emitter& em, const EmitterFrame& fr,
+    EmitterRuntime* rt, float s, float cellSize, bool velocityPass, NvFlowUint64 luid, NvFlowUint64 version)
+{
+    MeshFrame& m = rt->mesh;
+    *mp = NvFlowEmitterMeshParams_default;
+    mp->luid = luid;
+    mp->enabled = fr.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    mp->layer = 0;
+    mp->numSubSteps = 1u;
+    mp->velocityIsWorldSpace = NV_FLOW_TRUE;
+    float lo = em.bandMin * s, hi = em.bandMax * s;
+    if (velocityPass)
+    {
+        const float cell = cellSize * s;
+        const float pad = fmaxf(0.f, 0.5f * (4.f * cell - (hi - lo)));
+        lo -= pad;
+        hi += pad;
+        lo = fminf(lo, -fminf(m.innerDepth, 32.f * cell));
+    }
+    mp->minDistance = lo;
+    mp->maxDistance = hi;
+    mp->allocateMask = NV_FLOW_TRUE;
+    mp->orientationLeftHanded = m.mirrored ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    mp->velocity = NvFlowFloat3{0.f, 0.f, 0.f};  // per vertex below
+    // Flow's pressure solve takes divergence per cell, not per unit length:
+    // scale by the velocity cell, twice the density cell. Advection resets the
+    // channel every step, so it is replaced outright (hard coupling) rather
+    // than blended toward, or only a fraction of it would take effect.
+    // The source covers the band's outside shell too, not only the volume V the
+    // expansion rate was worked out for: spread it over V + A*shell instead
+    // (V/A = depth/3).
+    const float volumePerArea = m.innerDepth / 3.f;
+    const float spread = volumePerArea > 0.f ? volumePerArea / (volumePerArea + fmaxf(hi, 0.f)) : 0.f;
+    mp->divergence = m.divergence * spread * 2.f * cellSize * s;
+    mp->temperature = fr.temperature;
+    mp->fuel = fr.fuel;
+    mp->burn = fr.burn;
+    mp->smoke = fr.smoke;
+    mp->coupleRateVelocity = velocityPass ? em.coupleRateVelocity : 0.f;
+    mp->coupleRateDivergence = velocityPass && m.divergence != 0.f ? 1.0e5f : 0.f;
+    mp->coupleRateTemperature = velocityPass ? 0.f : em.coupleRateTemperature;
+    mp->coupleRateFuel = velocityPass ? 0.f : em.coupleRateFuel;
+    mp->coupleRateBurn = velocityPass ? 0.f : em.coupleRateBurn;
+    mp->coupleRateSmoke = velocityPass ? 0.f : em.coupleRateSmoke;
+
+    mp->meshPositions = m.positions.data();
+    mp->meshPositionCount = m.positions.size();
+    mp->meshPositionVersion = version;
+    mp->meshFaceVertexIndices = m.corners.data();
+    mp->meshFaceVertexIndexCount = m.corners.size();
+    mp->meshFaceVertexIndexVersion = version;
+    mp->meshFaceVertexCounts = m.faceSizes.data();
+    mp->meshFaceVertexCountCount = m.faceSizes.size();
+    mp->meshFaceVertexCountVersion = version;
+    mp->meshVelocities = m.velocities.data();
+    mp->meshVelocityCount = m.velocities.size();
+    mp->meshVelocityVersion = version;
+
+    if (m.cornerWeights.empty())
+    {
+        return;
+    }
+    if (velocityPass)
+    {
+        weightRates(m.cornerWeights, em.coupleRateVelocity, &rt->rateVelocity);
+        mp->meshCoupleRateVelocities = rt->rateVelocity.data();
+        mp->meshCoupleRateVelocityCount = rt->rateVelocity.size();
+        mp->meshCoupleRateVelocityVersion = version;
+    }
+    else
+    {
+        weightRates(m.cornerWeights, em.coupleRateTemperature, &rt->rateTemperature);
+        weightRates(m.cornerWeights, em.coupleRateFuel, &rt->rateFuel);
+        weightRates(m.cornerWeights, em.coupleRateBurn, &rt->rateBurn);
+        weightRates(m.cornerWeights, em.coupleRateSmoke, &rt->rateSmoke);
+        mp->meshCoupleRateTemperatures = rt->rateTemperature.data();
+        mp->meshCoupleRateTemperatureCount = rt->rateTemperature.size();
+        mp->meshCoupleRateTemperatureVersion = version;
+        mp->meshCoupleRateFuels = rt->rateFuel.data();
+        mp->meshCoupleRateFuelCount = rt->rateFuel.size();
+        mp->meshCoupleRateFuelVersion = version;
+        mp->meshCoupleRateBurns = rt->rateBurn.data();
+        mp->meshCoupleRateBurnCount = rt->rateBurn.size();
+        mp->meshCoupleRateBurnVersion = version;
+        mp->meshCoupleRateSmokes = rt->rateSmoke.data();
+        mp->meshCoupleRateSmokeCount = rt->rateSmoke.size();
+        mp->meshCoupleRateSmokeVersion = version;
+    }
+}
+
+static void fillPointEmitter(NvFlowEmitterPointParams* pp, const Emitter& em, const EmitterFrame& fr,
+    PointFrame* pts, NvFlowUint64 luid, NvFlowUint64 version)
+{
+    *pp = NvFlowEmitterPointParams_default;
+    pp->luid = luid;
+    pp->enabled = fr.enabled ? NV_FLOW_TRUE : NV_FLOW_FALSE;
+    pp->layer = 0;
+    pp->numSubSteps = 1u;
+    pp->velocityIsWorldSpace = NV_FLOW_TRUE;
+    pp->allocateMask = NV_FLOW_TRUE;
+    pp->velocity = NvFlowFloat3{0.f, 0.f, 0.f};  // per point below
+    pp->divergence = 0.f;
+    pp->temperature = fr.temperature;
+    pp->fuel = fr.fuel;
+    pp->burn = fr.burn;
+    pp->smoke = fr.smoke;
+    pp->coupleRateVelocity = em.coupleRateVelocity;
+    pp->coupleRateDivergence = 0.f;
+    pp->coupleRateTemperature = em.coupleRateTemperature;
+    pp->coupleRateFuel = em.coupleRateFuel;
+    pp->coupleRateBurn = em.coupleRateBurn;
+    pp->coupleRateSmoke = em.coupleRateSmoke;
+    pp->pointPositions = pts->positions.data();
+    pp->pointPositionCount = pts->positions.size();
+    pp->pointPositionVersion = version;
+    pp->pointVelocities = pts->velocities.data();
+    pp->pointVelocityCount = pts->velocities.size();
+    pp->pointVelocityVersion = version;
+}
+
 static int bake(const Scene& scene)
 {
+    const float s = scene.scale;
+
+    // open the geometry files first: a missing one should fail before the GPU starts
+    std::vector<EmitterRuntime> emitterRt(scene.emitters.size());
+    size_t meshEmitterCount = 0u, pointEmitterCount = 0u;
+    for (size_t e = 0u; e < scene.emitters.size(); e++)
+    {
+        const Emitter& em = scene.emitters[e];
+        if (em.source == eSourceSphere)
+        {
+            continue;
+        }
+        std::string geoErr;
+        if (!emitterRt[e].reader.open(em.geometryFile, &geoErr))
+        {
+            printf("ERROR %s\n", geoErr.c_str());
+            return 1;
+        }
+        (em.source == eSourceMesh ? meshEmitterCount : pointEmitterCount)++;
+    }
+
     std::vector<VulkanGpu> gpus;
     std::string vkErr;
     if (!queryVulkanGpus(&gpus, &vkErr))
@@ -409,7 +609,6 @@ static int bake(const Scene& scene)
         return 2;
     }
 
-    const float s = scene.scale;
     const int frameCount = scene.frameEnd - scene.frameStart + 1;
     const float dt = 1.f / scene.fps;
 
@@ -467,11 +666,17 @@ static int bake(const Scene& scene)
     std::vector<NvFlowEmitterBoxParams> boxes(scene.obstacles.size() * 2u, NvFlowEmitterBoxParams_default);
     std::vector<NvFlowEmitterBoxParams*> boxPtrs(boxes.size());
 
+    std::vector<NvFlowEmitterMeshParams> meshes(2u * meshEmitterCount, NvFlowEmitterMeshParams_default);
+    std::vector<NvFlowEmitterMeshParams*> meshPtrs(meshes.size());
+    std::vector<NvFlowEmitterPointParams> points(pointEmitterCount, NvFlowEmitterPointParams_default);
+    std::vector<NvFlowEmitterPointParams*> pointPtrs(points.size());
+    std::string geoErr;
+
     NvFlowGridParams* paramSrc = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.paramSrcNamed);
     NvFlowGridParams* gridParams = inst.loader.gridParamsInterface.mapGridParamsNamed(inst.gridParamsNamed);
 
-    printf("START frames=%d emitters=%zu obstacles=%zu cell=%g\n", frameCount, scene.emitters.size(),
-        scene.obstacles.size(), scene.cellSize);
+    printf("START frames=%d emitters=%zu (mesh %zu, particles %zu) obstacles=%zu cell=%g\n", frameCount,
+        scene.emitters.size(), meshEmitterCount, pointEmitterCount, scene.obstacles.size(), scene.cellSize);
     fflush(stdout);
 
     int result = 0;
@@ -482,7 +687,8 @@ static int bake(const Scene& scene)
         version++;
 
         // update emitters from this frame's samples
-        uint64_t activeEmitters = 0u;
+        uint64_t activeEmitters = 0u, activeMeshes = 0u, activePoints = 0u;
+        bool geoFailed = false;
         for (size_t e = 0u; e < scene.emitters.size(); e++)
         {
             const Emitter& em = scene.emitters[e];
@@ -491,6 +697,41 @@ static int bake(const Scene& scene)
                 continue;
             }
             const EmitterFrame& fr = em.frames[(size_t)frameIdx < em.frames.size() ? (size_t)frameIdx : em.frames.size() - 1u];
+            EmitterRuntime& rt = emitterRt[e];
+            if (em.source == eSourceMesh)
+            {
+                if (!rt.reader.readMesh(&rt.mesh, s, &geoErr))
+                {
+                    geoFailed = true;
+                    break;
+                }
+                if (!rt.mesh.positions.empty() && !rt.mesh.faceSizes.empty())
+                {
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        fillMeshEmitter(&meshes[activeMeshes], em, fr, &rt, s, scene.cellSize, pass == 1,
+                            200000u + 2u * e + (NvFlowUint64)pass, version);
+                        meshPtrs[activeMeshes] = &meshes[activeMeshes];
+                        activeMeshes++;
+                    }
+                }
+                continue;
+            }
+            if (em.source == eSourcePoints)
+            {
+                if (!rt.reader.readPoints(&rt.points, s, &geoErr))
+                {
+                    geoFailed = true;
+                    break;
+                }
+                if (!rt.points.positions.empty())
+                {
+                    fillPointEmitter(&points[activePoints], em, fr, &rt.points, 300000u + e, version);
+                    pointPtrs[activePoints] = &points[activePoints];
+                    activePoints++;
+                }
+                continue;
+            }
             NvFlowEmitterSphereParams& sp = spheres[activeEmitters];
             sp = NvFlowEmitterSphereParams_default;
             sp.luid = 100u + e;
@@ -517,6 +758,13 @@ static int bake(const Scene& scene)
             sp.multisample = em.multisample ? NV_FLOW_TRUE : NV_FLOW_FALSE;
             spherePtrs[activeEmitters] = &sp;
             activeEmitters++;
+        }
+
+        if (geoFailed)
+        {
+            printf("ERROR %s\n", geoErr.c_str());
+            result = 5;
+            break;
         }
 
         uint64_t activeBoxes = 0u;
@@ -570,14 +818,16 @@ static int bake(const Scene& scene)
         NvFlowGridOffscreenLayerParams* pOffscreen = &offscreenParams;
         NvFlowGridRenderLayerParams* pRender = &renderParams;
 
-        NvFlowDatabaseTypeSnapshot typeSnapshots[5u] = {
+        NvFlowDatabaseTypeSnapshot typeSnapshots[] = {
             {version, &NvFlowGridSimulateLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pSim, 1u},
             {version, &NvFlowGridEmitterSphereParams_NvFlowReflectDataType, (NvFlowUint8**)spherePtrs.data(), activeEmitters},
             {version, &NvFlowGridEmitterBoxParams_NvFlowReflectDataType, (NvFlowUint8**)boxPtrs.data(), activeBoxes},
+            {version, &NvFlowGridEmitterMeshParams_NvFlowReflectDataType, (NvFlowUint8**)meshPtrs.data(), activeMeshes},
+            {version, &NvFlowGridEmitterPointParams_NvFlowReflectDataType, (NvFlowUint8**)pointPtrs.data(), activePoints},
             {version, &NvFlowGridOffscreenLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pOffscreen, 1u},
             {version, &NvFlowGridRenderLayerParams_NvFlowReflectDataType, (NvFlowUint8**)&pRender, 1u}
         };
-        NvFlowDatabaseSnapshot snapshot = {version, typeSnapshots, 5u};
+        NvFlowDatabaseSnapshot snapshot = {version, typeSnapshots, sizeof(typeSnapshots) / sizeof(typeSnapshots[0])};
         const double absoluteSimTime = (double)(frameIdx + 1) * (double)dt;
         NvFlowGridParamsDescSnapshot descSnapshot = {snapshot, absoluteSimTime, dt, NV_FLOW_FALSE, nullptr, 0u};
         inst.loader.gridParamsInterface.commitParams(paramSrc, &descSnapshot);

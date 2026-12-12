@@ -1,12 +1,39 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Samples the Blender scene and writes the text scene file read by flowbake."""
+"""Samples the Blender scene and writes the text scene file read by flowbake.
+
+Meshes and particles go into binary files next to it (see geometry.py)."""
+
+import os
 
 import bpy
 from mathutils import Vector
 
+from . import geometry
+
+# object types that evaluate to a mesh
+GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "META", "FONT"}
+
 
 def emitter_objects(scene):
     return [ob for ob in scene.objects if ob.flow_emitter.enabled]
+
+
+def emitter_source(ob):
+    """What the emitter actually emits from: SPHERE, MESH or PARTICLES."""
+    src = ob.flow_emitter.source
+    if src == "MESH" and ob.type not in GEOMETRY_TYPES:
+        return "SPHERE"
+    if src == "PARTICLES" and ob.type != "MESH":
+        return "SPHERE"
+    return src
+
+
+def mesh_band(voxel_size, inside, outside):
+    """(min, max) signed distance to the surface that the emitter fills, at least a voxel wide."""
+    lo, hi = -inside, outside
+    if hi - lo < voxel_size:
+        hi = lo + voxel_size
+    return lo, hi
 
 
 def obstacle_objects(scene):
@@ -53,8 +80,11 @@ def frame_range(scene):
     return s.frame_start, max(s.frame_start, s.frame_end)
 
 
-def sample_objects(scene, emitters, obstacles, start, end, progress=None):
-    """Returns ({emitter name: [per-frame tuple]}, {obstacle name: [per-frame tuple]})."""
+def sample_objects(scene, emitters, obstacles, start, end, progress=None, streams=None):
+    """Returns ({emitter name: [per-frame tuple]}, {obstacle name: [per-frame tuple]}).
+
+    streams maps object names to geometry streams that get one record per frame."""
+    streams = streams or {}
     samples = {ob.name: [] for ob in emitters}
     obstacle_samples = {ob.name: [] for ob in obstacles}
     voxel_size = scene.flow_smoke.voxel_size
@@ -65,6 +95,15 @@ def sample_objects(scene, emitters, obstacles, start, end, progress=None):
             depsgraph = bpy.context.evaluated_depsgraph_get()
             for ob in emitters:
                 em = ob.flow_emitter
+                stream = streams.get(ob.name)
+                if isinstance(stream, geometry.MeshStream):
+                    stream.push(geometry.MeshSample(
+                        ob, depsgraph, em.vertex_group, tuple(em.velocity), em.normal_velocity,
+                        em.inherit_velocity))
+                elif isinstance(stream, geometry.PointStream):
+                    stream.push(*geometry.particle_points(
+                        ob, depsgraph, em.particle_system, em.particle_size, voxel_size,
+                        tuple(em.velocity), em.inherit_velocity))
                 p = ob.matrix_world.translation.copy()
                 samples[ob.name].append((
                     p, _radius(ob, em), tuple(em.velocity),
@@ -96,7 +135,22 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
     fps = scene.render.fps / scene.render.fps_base
     emitters = emitter_objects(scene)
     obstacles = obstacle_objects(scene)
-    samples, obstacle_samples = sample_objects(scene, emitters, obstacles, start, end, progress)
+    geo_dir = os.path.dirname(os.path.abspath(path))
+    streams, geo_files = {}, {}
+    try:
+        for i, ob in enumerate(emitters):
+            src = emitter_source(ob)
+            if src == "MESH":
+                geo_files[ob.name] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
+                streams[ob.name] = geometry.MeshStream(geo_files[ob.name], fps)
+            elif src == "PARTICLES":
+                geo_files[ob.name] = os.path.join(geo_dir, "geo_emitter_%d.bin" % i)
+                streams[ob.name] = geometry.PointStream(geo_files[ob.name])
+        samples, obstacle_samples = sample_objects(scene, emitters, obstacles, start, end, progress,
+                                                   streams)
+    finally:
+        for stream in streams.values():
+            stream.close()
 
     lines = [
         "# flowbake scene, written by the Flow GPU Smoke Blender add-on",
@@ -140,6 +194,13 @@ def write_scene_file(path, scene, out_dir, device_index=-1, progress=None):
             "couple_burn %.9g" % em.couple_burn,
             "multisample %d" % int(em.multisample),
         ]
+        src = emitter_source(ob)
+        if src == "MESH":
+            lo, hi = mesh_band(s.voxel_size, em.volume_distance, em.surface_distance)
+            lines += ["source mesh", "geometry_file %s" % geo_files[ob.name],
+                      "mesh_band %.9g %.9g" % (lo, hi)]
+        elif src == "PARTICLES":
+            lines += ["source points", "geometry_file %s" % geo_files[ob.name]]
         for i, (p, r, vel, temp, fuel, smoke, burn, active) in enumerate(frames):
             # object motion -> gas velocity
             motion = _motion(frames, i, fps, lambda fr: fr[0])

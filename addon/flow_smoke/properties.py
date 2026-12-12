@@ -67,6 +67,38 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
         default=True,
         options={"ANIMATABLE"},
     )
+    source: EnumProperty(
+        name="Emit From",
+        items=[
+            ("SPHERE", "Sphere", "A sphere around the object's origin"),
+            ("MESH", "Mesh", "The object's evaluated mesh (modifiers, armature, shape keys): "
+                             "its surface and optionally its volume"),
+            ("PARTICLES", "Particles", "The live particles of one of the object's particle systems"),
+        ],
+        default="SPHERE",
+    )
+    surface_distance: FloatProperty(
+        name="Surface Thickness", default=0.05, min=0.0, soft_max=1.0, unit="LENGTH",
+        description="Emit up to this far outside the mesh surface",
+    )
+    volume_distance: FloatProperty(
+        name="Volume Depth", default=0.0, min=0.0, soft_max=1.0, unit="LENGTH",
+        description="Emit up to this far inside the mesh (0 = surface only). Needs a closed mesh",
+    )
+    vertex_group: StringProperty(
+        name="Vertex Group", default="",
+        description="Scale emission by this vertex group's weights (empty = everywhere)",
+    )
+    normal_velocity: FloatProperty(
+        name="Normal Velocity", default=0.0, soft_min=-10.0, soft_max=10.0, unit="VELOCITY",
+        description="Push the gas out along the surface normals (m/s). Negative sucks inward",
+        options={"ANIMATABLE"},
+    )
+    particle_system: StringProperty(name="Particle System", default="")
+    particle_size: FloatProperty(
+        name="Size Scale", default=1.0, min=0.0, soft_max=10.0,
+        description="Multiplies each particle's size to get the radius it emits in",
+    )
     preset: EnumProperty(
         name="Type",
         items=[
@@ -101,7 +133,8 @@ class FlowEmitterSettings(bpy.types.PropertyGroup):
     )
     inherit_velocity: FloatProperty(
         name="Inherit Motion", default=1.0, min=0.0, soft_max=2.0,
-        description="How much of the object's own motion is passed to the gas",
+        description="How much of the object's own motion (or the mesh surface's, or the "
+                    "particles') is passed to the gas",
     )
     couple_velocity: FloatProperty(name="Velocity", default=2.0, min=0.0, soft_max=20.0,
                                    description="How strongly the emitter forces its velocity (per second)")

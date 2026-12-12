@@ -46,8 +46,19 @@ needs installing.
 ## Use
 
 1. 3D View sidebar (`N`) → **Flow** tab → **Add Flow Emitter** (Fire, Smoke or
-   Fire + Smoke). Any mesh can also be an emitter: tick *is a Flow Emitter*.
-   Emitters are spheres sized from the object.
+   Fire + Smoke). Any object can also be an emitter: tick *is a Flow Emitter*
+   and pick what it **Emits From**:
+   * **Sphere**: a sphere around the object's origin, sized from the object.
+   * **Mesh**: the evaluated mesh, so modifiers, armatures and shape keys
+     count. It emits within *Surface Thickness* outside the surface and
+     *Volume Depth* inside it (a closed mesh is needed for that). A *Vertex
+     Group* scales emission per vertex. *Normal Velocity* blows the gas out
+     along the normals. *Inherit Motion* passes the surface's own motion,
+     deformation included, to the gas.
+   * **Particles**: the live particles of one of the object's particle
+     systems. *Size Scale* turns each particle's size into an emission
+     radius. Particles cross a voxel quickly, so they usually need a higher
+     *Emission Strength* (try 20 to 50).
 2. Optional: select objects the gas should flow around and click
    **Add Flow Obstacle**, or click it with nothing selected to add a cube
    obstacle. An obstacle is the object's bounding box. It follows the
@@ -99,6 +110,7 @@ the Linux tests.
 | `native/flowbake/` | `flowbake` C++ source: Flow driver, NanoVDB → `.fbk` writer, Vulkan GPU query |
 | `native/tests/` | Builds real NanoVDB grids, writes them to `.fbk`, converts to `.vdb` and checks every voxel |
 | `tests/run_e2e.py` | Full add-on test inside Blender (`pip install bpy`) with a stand-in solver |
+| `tests/run_gpu.py` | Bakes small scenes with the real `flowbake` on the GPU and checks where the smoke and gas go |
 | `scripts/build_windows.ps1` | Fetches and builds Flow (pinned commit) and `flowbake`, then packages the zip |
 | `scripts/make_zip.py` | Packages the add-on, `flowbake` and Flow's DLLs into the extension zip |
 
@@ -114,14 +126,14 @@ the Linux tests.
   (including frame offsets), the Volume object and material, and the
   Free/Load buttons.
 
-**Not tested yet (needs a real RTX GPU):** the Flow simulation itself. That
-includes how emitter settings, units and the default physics values feel. If
-something looks wrong, send `flowbake.log` from the cache folder.
+**Tested on a GPU (`tests/run_gpu.py`, run by hand):** sphere, mesh surface,
+vertex group, deforming mesh, mesh velocity, normal velocity and particle
+emitters. Each case bakes a small scene and checks where the smoke ends up
+or how fast the gas moves. How the default physics values *feel* is not
+tested. If something looks wrong, send `flowbake.log` from the cache folder.
 
-**Not done yet:** mesh-shaped emitters (Flow has mesh, box and texture
-emitters; only spheres are wired up), mesh-shaped obstacles (obstacles are
-bounding boxes), a live viewport preview,
-and Linux packaging.
+**Not done yet:** mesh-shaped obstacles (obstacles are bounding boxes), a
+live viewport preview, and Linux packaging.
 
 ## License
 

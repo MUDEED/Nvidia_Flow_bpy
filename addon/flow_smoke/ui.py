@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import bpy
 
-from . import bake, properties
+from . import bake, properties, scene_export
 
 
 class FlowPanel:
@@ -59,9 +59,26 @@ class FLOW_PT_emitter(FlowPanel, bpy.types.Panel):
         layout.use_property_decorate = True
         layout.prop(em, "active")
         layout.prop(em, "preset")
-        layout.prop(em, "radius_mode")
-        if em.radius_mode == "CUSTOM":
-            layout.prop(em, "radius")
+        layout.prop(em, "source")
+        source = scene_export.emitter_source(ob)
+        if source != em.source:
+            layout.label(text="Not a mesh object: emits from a sphere", icon="ERROR")
+        if source == "SPHERE":
+            layout.prop(em, "radius_mode")
+            if em.radius_mode == "CUSTOM":
+                layout.prop(em, "radius")
+        elif source == "MESH":
+            col = layout.column(align=True)
+            col.prop(em, "surface_distance")
+            col.prop(em, "volume_distance")
+            if ob.type == "MESH":
+                layout.prop_search(em, "vertex_group", ob, "vertex_groups")
+            layout.prop(em, "normal_velocity")
+        else:
+            layout.prop_search(em, "particle_system", ob, "particle_systems")
+            if not em.particle_system or ob.particle_systems.get(em.particle_system) is None:
+                layout.label(text="Pick a particle system: nothing is emitted", icon="ERROR")
+            layout.prop(em, "particle_size")
         col = layout.column(align=True)
         col.prop(em, "temperature")
         col.prop(em, "fuel")
