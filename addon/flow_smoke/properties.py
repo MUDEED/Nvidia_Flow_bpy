@@ -183,6 +183,13 @@ class FlowObstacleSettings(bpy.types.PropertyGroup):
     )
 
 
+def _use_scene_range_changed(self, context):
+    # start a custom range from the shot, so a pre-roll is one number to change
+    if not self.use_scene_range and context.scene is not None:
+        self.frame_start = context.scene.frame_start
+        self.frame_end = context.scene.frame_end
+
+
 class FlowFieldSettings(bpy.types.PropertyGroup):
     """Flow settings of a Blender force field (Physics > Force Field)."""
     use: BoolProperty(
@@ -204,8 +211,13 @@ class FlowFieldSettings(bpy.types.PropertyGroup):
 class FlowSceneSettings(bpy.types.PropertyGroup):
     # cache / frames
     cache_dir: StringProperty(name="Cache", subtype="DIR_PATH", default="//flow_cache/")
-    use_scene_range: BoolProperty(name="Use Scene Frame Range", default=True)
-    frame_start: IntProperty(name="Start", default=1)
+    use_scene_range: BoolProperty(
+        name="Use Scene Frame Range", default=True, update=_use_scene_range_changed,
+        description="Simulate the scene's frame range. Off: set your own, e.g. start earlier "
+                    "than the shot so the smoke is already going at its first frame",
+    )
+    frame_start: IntProperty(name="Start", default=1,
+                             description="First simulated frame (can be before the shot)")
     frame_end: IntProperty(name="End", default=120)
 
     # resolution
